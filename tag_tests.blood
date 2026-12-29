@@ -1,0 +1,143 @@
+namespace audio_metadata
+
+priv fn generate(tools: Tools, path: str, codec: str, seconds: str)
+    needs { std.sys.Process } fails { Error } {
+    run(tools.ffmpeg, ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=417:sample_rate=48000",
+        "-t", seconds.clone(), "-c:a", codec.clone(), "-metadata", "artist=Fixture Artist",
+        "-metadata", "title=Original", "-metadata", "album=Keep Album", "-metadata", "date=2024-08-09",
+        "-metadata", "comment=remove me", "file:${path}"], 1048576, 15)?
+    return
+}
+
+priv fn packet_data(tools: Tools, path: str, check_trim: bool) -> Vec<str> needs { std.sys.Process } fails { Error } {
+    let bytes = run(tools.ffprobe, ["-v", "error", "-protocol_whitelist", "file,pipe", "-select_streams", "a:0",
+        "-show_packets", "-show_entries", "packet=data_hash:packet_side_data=skip_samples,discard_padding",
+        "-show_data_hash", "sha256", "-of", "json", "file:${path}"], 1048576, 15)?
+    let doc = parse(bytes[..])?
+    let .Some(packets) = doc.root().get("packets") else { fail Error.Invalid { message: "missing packets" } }
+    let hashes = Vec.new<str>()
+    let iter = packets.elems()
+    while iter.next(packets) is .Some(packet) {
+        let hash = text(packet, "data_hash")
+        if check_trim && packet.get("side_data_list") is .Some(list) {
+            let entries = list.elems()
+            while entries.next(list) is .Some(entry) {
+                let skip = uint(number(entry, "skip_samples"))
+                let discard = uint(number(entry, "discard_padding"))
+                if skip != 0 || discard != 0 { hash.push(":${skip}:${discard}") }
+            }
+        }
+        hashes.push(move hash)
+    }
+    move hashes
+}
+
+priv fn make_cover(tools: Tools) -> Vec<u8> needs { std.sys.Process } fails { Error } {
+    run(tools.ffmpeg, ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1200x600",
+        "-frames:v", "1", "-threads", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1"], 1048576, 15)?
+}
+
+test "tag edits preserve encoded audio and the untouched source in five containers" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("audio-metadata-test")?
+        defer std.r#test.TempDir.close(move temp)?
+        let tools = Tools {}
+        let token = CancellationToken {}
+        let cover = make_cover(tools)?
+        let formats: Vec<(str, str)> = [("mp3", "libmp3lame"), ("m4a", "aac"), ("flac", "flac"),
+            ("opus", "libopus"), ("ogg", "libvorbis")]
+        for pair in formats {
+            let (ext, codec) = pair
+            let source = std.path.join(temp.path(), "original.${ext}")
+            let target = std.path.join(temp.path(), "edited.${ext}")
+            generate(tools, source, codec, "0.5")?
+            let before = std.sys.Fs.read(source)?
+            let prior = inspect(tools, source, token)?
+            assert prior.artist == "Fixture Artist"
+            assert prior.title == "Original"
+            assert prior.year is .Some(2024)
+            assert !prior.has_artwork
+            let ogg = ext == "ogg" || ext == "opus"
+            let original_packets = packet_data(tools, source, ogg)?
+            let update = TagUpdate { title: .Some("Changed — fixture"), comment: .Some(""), artwork: .Some(cover.clone()) }
+            assert write(tools, source, target, update, token)? == target
+            let after = inspect(tools, target, token)?
+            assert after.title == "Changed — fixture"
+            assert after.album == "Keep Album"
+            assert after.comment == ""
+            assert after.has_artwork
+            assert after.is_square_artwork
+            assert after.artwork_width == 1400
+            assert after.artwork_height == 1400
+            assert after.duration_seconds > 0.4
+            let json = std.json.decode<Inspection>(after.json())?
+            assert json.path == target
+            assert json.tags.contains("album")
+            assert packet_data(tools, target, ogg)? == original_packets
+            if ogg { assert after.duration_seconds == prior.duration_seconds }
+            assert write(tools, target, target, TagUpdate { genre: .Some("Synthetic") }, token)? == target
+            let with_cover = inspect(tools, target, token)?
+            assert with_cover.genre == "Synthetic"
+            assert with_cover.is_square_artwork
+            assert packet_data(tools, target, ogg)? == original_packets
+            assert std.sys.Fs.read(source)? == before
+            assert try { write(tools, source, target, update, token)?; false } catch {
+                Error.Collision { .. } => true,
+                error => fail error,
+            }
+        }
+    }
+}
+
+test "failed and cancelled writes preserve bytes and leave no staged entries" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("audio-metadata-atomic")?
+        defer std.r#test.TempDir.close(move temp)?
+        let tools = Tools {}
+        let token = CancellationToken {}
+        let source = std.path.join(temp.path(), "-track [demo].flac")
+        generate(tools, source, "flac", "0.2")?
+        let before = std.sys.Fs.read(source)?
+        let invalid = TagUpdate { artwork: .Some([12u8, 34u8]) }
+        assert try { write(tools, source, source, invalid, token)?; false } catch { Error.Tool { .. } => true, error => fail error }
+        assert std.sys.Fs.read(source)? == before
+        assert try { write(tools, source, source, TagUpdate {}, CancellationToken { cancelled: true })?; false } catch {
+            Error.Cancelled => true,
+            error => fail error,
+        }
+        assert std.sys.Fs.list(temp.path())?.len() == 1
+        let copy = clean_output(source, temp.path(), token)?
+        assert copy.ends_with("/-track.flac")
+        assert std.sys.Fs.read(copy)? == before
+        assert clean_output(source, temp.path(), token)?.ends_with("/-track (1).flac")
+        assert write(tools, source, source, TagUpdate { title: .Some("In place") }, token)? == source
+        assert inspect(tools, source, token)?.title == "In place"
+    }
+}
+
+test "inspection ignores ordinary video and invalid containers fail safely" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("audio-metadata-inspect")?
+        defer std.r#test.TempDir.close(move temp)?
+        let tools = Tools {}
+        let token = CancellationToken {}
+        let media = std.path.join(temp.path(), "ordinary-video.mp4")
+        run(tools.ffmpeg, ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=64x48",
+            "-f", "lavfi", "-i", "sine=frequency=417", "-t", "0.1", "-c:v", "mpeg4", "-c:a", "aac",
+            "file:${media}"], 1048576, 15)?
+        let inspection = inspect(tools, media, token)?
+        assert inspection.codec == "aac"
+        assert !inspection.has_artwork
+        let broken = std.path.join(temp.path(), "broken.ogg")
+        generate(tools, broken, "libvorbis", "0.25")?
+        let corrupted = std.sys.Fs.read(broken)?
+        corrupted[22] ^= 1
+        std.sys.Fs.write(broken, corrupted)?
+        assert try { write(tools, broken, broken, TagUpdate {}, token)?; false } catch {
+            Error.Invalid { .. } => true,
+            error => fail error,
+        }
+        assert std.sys.Fs.read(broken)? == corrupted
+        assert std.sys.Fs.list(temp.path())?.len() == 2
+    }
+}

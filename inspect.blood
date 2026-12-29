@@ -1,0 +1,122 @@
+namespace audio_metadata
+
+@derive(std.Json)
+pub struct Inspection {
+    pub path: str
+    pub filename: str
+    pub format: str = ""
+    pub codec: str = ""
+    pub duration_seconds: f64 = 0.0
+    pub bit_rate_kbps: u32 = 0
+    pub sample_rate_hz: u32 = 0
+    pub channels: u32 = 0
+    pub title: str = ""
+    pub artist: str = ""
+    pub album: str = ""
+    pub date: str = ""
+    pub year: Option<u32> = .None
+    pub bpm: Option<f64> = .None
+    pub genre: str = ""
+    pub comment: str = ""
+    pub label: str = ""
+    pub composer: str = ""
+    pub remixer: str = ""
+    pub has_artwork: bool = false
+    pub artwork_width: u32 = 0
+    pub artwork_height: u32 = 0
+    pub is_square_artwork: bool = false
+    pub tags: Map<str, str> = Map.new()
+}
+
+pub fn Inspection.json(info: Inspection) -> str { std.json.encode(info) }
+
+pub fn inspect(tools: Tools, path: str, token: CancellationToken) -> Inspection
+    needs { std.sys.Process } fails { Error } {
+    check_cancel(token)?
+    let bytes = probe(tools, path)?
+    let doc = parse(bytes[..])?
+    let root = doc.root()
+    let result = Inspection { path: path.clone(), filename: basename(path) }
+    if root.get("format") is .Some(format) {
+        result.format = text(format, "format_name")
+        result.duration_seconds = number(format, "duration")
+        result.bit_rate_kbps = uint(number(format, "bit_rate") / 1000.0)
+        merge_tags(mut result.tags, format)
+    }
+    let streams = root.get("streams")
+    let found_audio = false
+    if streams is .Some(items) {
+        let iter = items.elems()
+        while iter.next(items) is .Some(stream) {
+            if !found_audio && text(stream, "codec_type") == "audio" {
+                found_audio = true
+                result.codec = text(stream, "codec_name")
+                result.duration_seconds = std.num.max(result.duration_seconds, number(stream, "duration"))
+                result.bit_rate_kbps = std.num.max(result.bit_rate_kbps, uint(number(stream, "bit_rate") / 1000.0))
+                result.sample_rate_hz = uint(number(stream, "sample_rate"))
+                result.channels = uint(number(stream, "channels"))
+                merge_tags(mut result.tags, stream)
+            }
+            if attached_picture(stream) && (!result.has_artwork || front_cover(stream)) {
+                result.has_artwork = true
+                result.artwork_width = uint(number(stream, "width"))
+                result.artwork_height = uint(number(stream, "height"))
+            }
+        }
+    }
+    if !found_audio { fail Error.Invalid { message: "file has no audio stream" } }
+    result.is_square_artwork = result.artwork_width > 0 && result.artwork_width == result.artwork_height
+    result.title = tag(result.tags, ["title", "tit2"])
+    result.artist = tag(result.tags, ["artist", "tpe1", "album_artist", "tpe2"])
+    result.album = tag(result.tags, ["album", "talb"])
+    result.date = tag(result.tags, ["date", "year", "tdrc", "tyer"])
+    result.year = year(result.date)
+    let tempo = numeric(tag(result.tags, ["bpm", "tbpm"]))
+    if tempo > 0.0 { result.bpm = .Some(tempo) }
+    result.genre = tag(result.tags, ["genre", "tcon"])
+    result.comment = tag(result.tags, ["comment", "comm", "description"])
+    result.label = tag(result.tags, ["label", "publisher", "tpub"])
+    result.composer = tag(result.tags, ["composer", "tcom"])
+    result.remixer = tag(result.tags, ["remixer", "remixed_by", "tpe4"])
+    check_cancel(token)?
+    move result
+}
+
+priv fn attached_picture(stream: std.json.DocNode) -> bool {
+    if stream.get("disposition") is .Some(d) { return number(d, "attached_pic") == 1.0 }
+    false
+}
+
+priv fn front_cover(stream: std.json.DocNode) -> bool {
+    if stream.get("tags") is .Some(tags) {
+        return std.text.lower(text(tags, "comment")) == "cover (front)"
+    }
+    false
+}
+
+priv fn merge_tags(mut dest: Map<str, str>, node: std.json.DocNode) {
+    if node.get("tags") is .Some(tags) {
+        let fields = tags.fields()
+        while fields.next(tags) is .Some(field) {
+            let key = std.text.lower(field.key_str())
+            let value = text(tags, field.key_str()).trim()
+            if !value.is_empty() && !dest.contains(key) { dest.insert(move key, move value) }
+        }
+    }
+}
+
+priv fn tag(tags: Map<str, str>, keys: [str]) -> str {
+    for key in keys {
+        if tags.get_view(key) is .Some(value) { return value.to_owned() }
+    }
+    ""
+}
+
+priv fn year(date: str) -> Option<u32> {
+    if date.len() < 4 || !date.is_char_boundary(4) { return .None }
+    for i in 0u64..4 {
+        if date.byte(i) < 48 || date.byte(i) > 57 { return .None }
+    }
+    let value = try { std.num.parse_u64(date[..4])? } catch { std.Malformed => return .None, std.Overflow => return .None }
+    .Some(value.to_u32())
+}

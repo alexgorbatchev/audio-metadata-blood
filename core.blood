@@ -1,0 +1,102 @@
+namespace audio_metadata
+
+@derive(Show)
+pub enum Error {
+    Cancelled,
+    Invalid { message: str },
+    Collision { path: str },
+    Tool { message: str },
+    Provider { message: str },
+    NoMatch,
+}
+
+pub struct Tools {
+    pub ffmpeg: str = "ffmpeg"
+    pub ffprobe: str = "ffprobe"
+    pub curl: str = "curl"
+}
+
+/// Checked before subprocesses and before publishing a staged file.
+@derive(Copy)
+pub struct CancellationToken {
+    pub cancelled: bool = false
+}
+
+pub fn check_cancel(token: CancellationToken) fails { Error } {
+    if token.cancelled { fail Error.Cancelled }
+}
+
+/// Resolve tools through the caller's managed dependency directory without installing.
+pub fn Tools.managed(bin_dir: str) -> Tools
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { cli_deps.Error } {
+    let ffmpeg = cli_deps.executable(cli_deps.Dependency { name: "ffmpeg", minimum: "6.0", version_args: ["-version"] }, bin_dir)?
+    let ffprobe = cli_deps.executable(cli_deps.Dependency { name: "ffprobe", minimum: "6.0", version_args: ["-version"] }, bin_dir)?
+    let curl = cli_deps.executable(cli_deps.Dependency { name: "curl", minimum: "8.4" }, bin_dir)?
+    Tools { ffmpeg: move ffmpeg, ffprobe: move ffprobe, curl: move curl }
+}
+
+priv fn run(program: str, args: [str], limit: u64, seconds: u64) -> Vec<u8>
+    needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.to_vec()
+    cmd.timeout_ns = seconds * 1000000000
+    let output = try { std.sys.run_bytes(cmd, limit)? } catch {
+        _ => fail Error.Tool { message: "could not execute ${program}" },
+    }
+    if output.timed_out { fail Error.Tool { message: "${program} timed out" } }
+    if output.truncated { fail Error.Tool { message: "${program} exceeded its output limit" } }
+    if !(output.status is .Code { code: 0 }) {
+        fail Error.Tool { message: std.text.from_utf8_lossy(output.stderr[..]) }
+    }
+    move output.stdout
+}
+
+priv fn parse(bytes: [u8]) -> std.json.Doc from {} fails { Error } {
+    let doc = std.json.Doc.new()
+    try { doc.parse_bytes_into(bytes)? } catch {
+        _ => fail Error.Invalid { message: "invalid JSON response" },
+    }
+    move doc
+}
+
+priv fn text(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(field) && field.as_str() is .Some(value) { return move value }
+    ""
+}
+
+priv fn number(node: std.json.DocNode, key: str) -> f64 {
+    if node.get(key) is .Some(field) {
+        if field.as_f64() is .Some(value) { return nonnegative(value) }
+        if field.as_str() is .Some(value) { return numeric(value) }
+    }
+    0.0
+}
+
+priv fn nonnegative(value: f64) -> f64 {
+    if value >= 0.0 && value < 1.0e100 { value } else { 0.0 }
+}
+
+priv fn numeric(value: str) -> f64 {
+    let parsed = try { std.num.parse_f64(value)? } catch { std.Malformed => 0.0 }
+    nonnegative(parsed)
+}
+
+priv fn uint(value: f64) -> u32 { std.num.min(value, 4294967295.0).to_u32() }
+
+priv fn basename(path: str) -> str {
+    let pieces = path.split("/")
+    if pieces.is_empty() { return "" }
+    pieces[pieces.len() - 1].clone()
+}
+
+priv fn parent(path: str) -> str {
+    try { std.path.parent(path)? } catch { std.NotFound => "." }
+}
+
+priv fn probe(tools: Tools, path: str) -> Vec<u8> from {} needs { std.sys.Process } fails { Error } {
+    if path.is_empty() { fail Error.Invalid { message: "empty audio path" } }
+    let args: Vec<str> = ["-v", "error", "-protocol_whitelist", "file,pipe",
+        "-show_format", "-show_streams", "-print_format", "json", "file:${path}"]
+    let bytes = run(tools.ffprobe, args[..], 8 * 1024 * 1024, 30)?
+    move bytes
+}

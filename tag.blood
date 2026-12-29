@@ -1,0 +1,281 @@
+namespace audio_metadata
+
+pub struct TagUpdate {
+    pub title: Option<str> = .None
+    pub artist: Option<str> = .None
+    pub album: Option<str> = .None
+    pub genre: Option<str> = .None
+    pub date: Option<str> = .None
+    pub comment: Option<str> = .None
+    /// Encoded front cover. It is normalized to a 1400px square JPEG.
+    pub artwork: Option<Vec<u8>> = .None
+}
+
+pub fn clean_filename(raw: str) -> str {
+    let out = ""
+    let depth = 0u64
+    for c in raw.chars() {
+        if c == 91 { depth += 1 }
+        else if c == 93 { if depth > 0 { depth -= 1 } }
+        else if depth == 0 {
+            if c == 47 || c == 92 || c == 58 || c == 42 || c == 63 || c == 34 || c == 60 || c == 62 || c == 124 {
+                out.push(" ")
+            } else if c >= 32 && c != 127 || std.text.is_whitespace(c) {
+                std.text.push_char(mut out, c)
+            }
+        }
+    }
+    let clean = std.text.join(std.text.split_whitespace(out), " ")
+    let start = 0u64
+    let end = clean.len()
+    while start < end && (clean.byte(start) == 46 || clean.byte(start) == 32) { start += 1 }
+    while end > start && (clean.byte(end - 1) == 46 || clean.byte(end - 1) == 32) { end -= 1 }
+    if start == end { return "Unknown Track" }
+    clean[start..end].clone()
+}
+
+priv fn stage(dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let id = try { std.Uuid.v4()? } catch { _ => fail Error.Tool { message: "could not generate staging name" } }
+    let path = std.path.join(dir, ".audio-metadata-${id.text()}")
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+    move path
+}
+
+priv fn remove_stage(dir: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn square_art(tools: Tools, bytes: [u8], token: CancellationToken) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env } fails { Error, std.sys.IoError } {
+    check_cancel(token)?
+    if bytes.is_empty() || bytes.len() > 20 * 1024 * 1024 {
+        fail Error.Invalid { message: "cover must contain 1 byte to 20 MiB" }
+    }
+    let dir = stage(std.sys.temp_dir())?
+    defer remove_stage(dir)
+    let image = std.path.join(dir, "image")
+    std.sys.Fs.write(image, bytes.to_vec())?
+    let probe_bytes = probe(tools, image)?
+    let doc = parse(probe_bytes[..])?
+    let .Some(streams) = doc.root().get("streams") else { fail Error.Invalid { message: "missing artwork stream" } }
+    let .Some(stream) = streams.at(0) else { fail Error.Invalid { message: "missing artwork stream" } }
+    let codec = text(stream, "codec_name")
+    let width = number(stream, "width")
+    let height = number(stream, "height")
+    if (codec != "mjpeg" && codec != "png" && codec != "webp") ||
+        width < 1.0 || height < 1.0 || width > 16000.0 || height > 16000.0 ||
+        width * height > 32000000.0 {
+        fail Error.Invalid { message: "expected a bounded JPEG, PNG or WebP cover" }
+    }
+    let output = run(tools.ffmpeg, ["-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
+        "-threads", "1", "-i", "file:${image}", "-map", "0:v:0", "-frames:v", "1",
+        "-vf", "scale=1400:1400:force_original_aspect_ratio=increase:flags=lanczos,crop=1400:1400,setsar=1",
+        "-threads", "1", "-c:v", "mjpeg", "-q:v", "2", "-f", "image2pipe", "pipe:1"], 20 * 1024 * 1024, 30)?
+    check_cancel(token)?
+    move output
+}
+
+priv fn extension(path: str) -> str {
+    let name = basename(path)
+    let pieces = name.split(".")
+    if pieces.len() < 2 { "" } else { pieces[pieces.len() - 1].clone() }
+}
+
+priv fn muxer(ext: str) -> str fails { Error } {
+    match std.text.lower(ext) {
+        "mp3" => "mp3",
+        "m4a" => "ipod",
+        "flac" => "flac",
+        "opus" => "opus",
+        "ogg" => "ogg",
+        _ => fail Error.Invalid { message: "unsupported audio tag container" },
+    }
+}
+
+priv fn local_operand(path: str) -> str {
+    if path.starts_with("/") { path.clone() } else { "./${path}" }
+}
+
+priv fn publish(staged: str, source: str, target: str, token: CancellationToken)
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let source_stat = std.sys.Fs.stat(source)?
+    let fd = std.sys.Fs.open(staged, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, (source_stat.mode & 0o777u16).to_u32())?
+    check_cancel(token)?
+    if source == target {
+        std.sys.Fs.rename(staged, target)?
+    } else {
+        // POSIX link takes an exact destination operand and fails if it exists.
+        let _ = try { run("link", [local_operand(staged), local_operand(target)], 4096, 10)? } catch {
+            error => {
+                if destination_exists(target) { fail Error.Collision { path: target.clone() } }
+                fail error
+            },
+        }
+    }
+}
+
+priv fn destination_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn tag_arg(mut args: Vec<str>, key: str, value: Option<str>) {
+    if value is .Some(text_value) {
+        args.push("-metadata")
+        args.push("${key}=${text_value}")
+    }
+}
+
+priv fn append_updates(mut args: Vec<str>, update: TagUpdate) {
+    tag_arg(mut args, "title", update.title)
+    tag_arg(mut args, "artist", update.artist)
+    tag_arg(mut args, "album", update.album)
+    tag_arg(mut args, "genre", update.genre)
+    tag_arg(mut args, "date", update.date)
+    tag_arg(mut args, "comment", update.comment)
+}
+
+priv fn picture_block(jpeg: [u8]) -> str {
+    let picture = std.bytes.Bytes.new()
+    picture.push_u32_be(3)
+    picture.push_u32_be(10)
+    picture.push_str("image/jpeg")
+    picture.push_u32_be(0)
+    picture.push_u32_be(1400)
+    picture.push_u32_be(1400)
+    picture.push_u32_be(24)
+    picture.push_u32_be(0)
+    picture.push_u32_be(jpeg.len().to_u32())
+    picture.push_bytes(jpeg)
+    std.enc.base64_str(picture.view_of(), .Standard)
+}
+
+/// Stage in the destination filesystem. Only a successful publish changes the target.
+pub fn write(tools: Tools, source: str, target: str, update: TagUpdate, token: CancellationToken) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env } fails { Error, std.sys.IoError } {
+    check_cancel(token)?
+    if source != target && destination_exists(target) { fail Error.Collision { path: target.clone() } }
+    if std.sys.Fs.lstat(source)?.kind != .File {
+        fail Error.Invalid { message: "source must be a regular file" }
+    }
+    let format = muxer(extension(source))?
+    let ogg = format == "ogg" || format == "opus"
+    let dir = stage(parent(target))?
+    defer remove_stage(dir)
+    let staged = std.path.join(dir, "audio")
+    if ogg {
+        let cover = ""
+        if update.artwork is .Some(artwork) {
+            let jpeg = square_art(tools, artwork[..], token)?
+            cover = picture_block(jpeg[..])
+        }
+        write_ogg(source, staged, format == "opus", update, cover, token)?
+        publish(staged, source, target, token)?
+        return target.clone()
+    }
+    let args: Vec<str> = ["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-i", "file:${source}"]
+    let replacement = update.artwork.is_some()
+    if update.artwork is .Some(artwork) {
+        let jpeg = square_art(tools, artwork[..], token)?
+        let picture = std.path.join(dir, "cover.jpg")
+        std.sys.Fs.write(picture, jpeg)?
+        args.push("-protocol_whitelist")
+        args.push("file,pipe")
+        args.push("-i")
+        args.push("file:${picture}")
+    }
+    // Map streams explicitly, excluding only the old front cover when replacing it.
+    let bytes = probe(tools, source)?
+    let doc = parse(bytes[..])?
+    let .Some(streams) = doc.root().get("streams") else { fail Error.Invalid { message: "missing audio streams" } }
+    let items = streams.elems()
+    let videos = 0u64
+    let audio = false
+    while items.next(streams) is .Some(stream) {
+        if text(stream, "codec_type") == "audio" { audio = true }
+        let attached = attached_picture(stream)
+        if replacement && attached && front_cover(stream) { continue }
+        let index = uint(number(stream, "index"))
+        args.push("-map")
+        args.push("0:${index}")
+        if text(stream, "codec_type") == "video" { videos += 1 }
+    }
+    if !audio { fail Error.Invalid { message: "file has no audio stream" } }
+    if replacement {
+        args.push("-map")
+        args.push("1:v:0")
+        args.push("-disposition:v:${videos}")
+        args.push("attached_pic")
+        args.push("-metadata:s:v:${videos}")
+        args.push("comment=Cover (front)")
+    }
+    append_updates(mut args, update)
+    args.push("-c")
+    args.push("copy")
+    args.push("-f")
+    args.push(format)
+    args.push("file:${staged}")
+    run(tools.ffmpeg, args[..], 1024 * 1024, 90)?
+    publish(staged, source, target, token)?
+    target.clone()
+}
+
+priv fn numbered(dir: str, stem: str, ext: str, n: u64) -> str {
+    std.path.join(dir, if n == 0 { "${stem}.${ext}" } else { "${stem} (${n}).${ext}" })
+}
+
+pub fn apply(tools: Tools, source: str, metadata: Metadata, out_dir: str, artwork: Option<Vec<u8>>,
+    token: CancellationToken) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env } fails { Error, std.sys.IoError } {
+    let ext = extension(source)
+    if ext.is_empty() { fail Error.Invalid { message: "audio file has no extension" } }
+    let stem = clean_filename(if metadata.artist.is_empty() { metadata.title.clone() }
+        else { "${metadata.artist} - ${metadata.title}" })
+    let fetched = metadata.fetched_at
+    let day = if fetched.len() >= 10 && fetched.is_char_boundary(10) { fetched[..10].clone() } else { fetched.clone() }
+    let update = TagUpdate {
+        title: .Some(metadata.title.clone()), artist: .Some(metadata.artist.clone()),
+        album: when_known(metadata.album), genre: when_known(metadata.genre), date: when_known(metadata.release_date),
+        comment: .Some("Source: ${metadata.audio_source_url} | Metadata: ${metadata.provider} | Fetched: ${day}"),
+        artwork: artwork.clone(),
+    }
+    for n in 0u64..1000 {
+        let dest = numbered(out_dir, stem, ext, n)
+        if dest != source && destination_exists(dest) { continue }
+        try { return write(tools, source, dest, update, token)? } catch {
+            Error.Collision { .. } => continue,
+            error => fail error,
+        }
+    }
+    fail Error.Invalid { message: "no free destination filename" }
+}
+
+priv fn when_known(value: str) -> Option<str> {
+    if value.is_empty() { .None } else { .Some(value.clone()) }
+}
+
+pub fn clean_output(source: str, out_dir: str, token: CancellationToken) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { Error, std.sys.IoError } {
+    check_cancel(token)?
+    if std.sys.Fs.lstat(source)?.kind != .File { fail Error.Invalid { message: "source must be a regular file" } }
+    let ext = extension(source)
+    let name = basename(source)
+    let stem = clean_filename(if ext.is_empty() { name.clone() } else { name[..name.len() - ext.len() - 1].clone() })
+    let suffix = if ext.is_empty() { "audio" } else { ext.clone() }
+    if source == numbered(out_dir, stem, suffix, 0) { return source.clone() }
+    let dir = stage(out_dir)?
+    defer remove_stage(dir)
+    let staged = std.path.join(dir, "audio")
+    std.sys.Fs.copy_file(source, staged)?
+    for n in 0u64..1000 {
+        let dest = numbered(out_dir, stem, suffix, n)
+        if destination_exists(dest) { continue }
+        try { publish(staged, source, dest, token)?; return move dest } catch {
+            Error.Collision { .. } => continue,
+            error => fail error,
+        }
+    }
+    fail Error.Invalid { message: "no free destination filename" }
+}

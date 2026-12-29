@@ -1,0 +1,474 @@
+namespace audio_metadata
+
+@derive(std.Json)
+pub struct Metadata {
+    pub title: str = ""
+    pub artist: str = ""
+    pub album: str = ""
+    pub genre: str = ""
+    pub release_date: str = ""
+    pub cover_url: str = ""
+    pub provider: str = ""
+    pub audio_source_url: str = ""
+    pub fetched_at: str = "1970-01-01T00:00:00Z"
+}
+
+pub fn Metadata.json(metadata: Metadata) -> str { std.json.encode(metadata) }
+
+pub struct Endpoints {
+    pub itunes: str = "https://itunes.apple.com/search"
+    pub musicbrainz: str = "https://musicbrainz.org/ws/2/recording"
+    pub covers: str = "https://coverartarchive.org"
+    pub acoustid: str = "https://api.acoustid.org/v2/lookup"
+    pub shazam_recognition: Option<str> = .None
+}
+
+pub struct Resolver {
+    pub tools: Tools = Tools {}
+    pub endpoints: Endpoints = Endpoints {}
+    pub user_agent: str
+    pub acoustid_client: str = ""
+    pub cache: Cache = Cache {}
+    musicbrainz_start: Option<i64> = .None
+}
+
+pub struct Recognition {
+    pub metadata: Option<Metadata> = .None
+    pub incomplete: bool = false
+}
+
+priv fn url_args(url: str) -> Vec<str> fails { Error } {
+    let parsed = try { std.url.parse(url)? } catch {
+        _ => fail Error.Invalid { message: "invalid provider URL" },
+    }
+    if (parsed.scheme != "http" && parsed.scheme != "https") || parsed.host.is_empty() || !parsed.userinfo.is_empty() {
+        fail Error.Invalid { message: "expected HTTP(S) URL without embedded credentials" }
+    }
+    let args: Vec<str> = ["--disable", "--silent", "--show-error", "--globoff", "--fail",
+        "--proto", "=http,https", "--proto-redir", "=https", "--location", "--max-redirs", "4", "--max-time", "15"]
+    if parsed.host == "127.0.0.1" || parsed.host == "localhost" || parsed.host == "::1" {
+        args.push("--noproxy")
+        args.push("*")
+    }
+    args.push("--url")
+    args.push(url.clone())
+    move args
+}
+
+priv fn request(resolver: Resolver, endpoint: str, fields: [(str, str)], post: bool, limit: u64,
+    token: CancellationToken) -> Vec<u8> needs { std.sys.Process } fails { Error } {
+    check_cancel(token)?
+    if resolver.user_agent.trim().is_empty() {
+        fail Error.Invalid { message: "provide an application HTTP user agent" }
+    }
+    for i in 0u64..resolver.user_agent.len() {
+        if resolver.user_agent.byte(i) < 32 || resolver.user_agent.byte(i) == 127 {
+            fail Error.Invalid { message: "invalid user agent" }
+        }
+    }
+    let args = url_args(endpoint)?
+    args.push("--user-agent")
+    args.push(resolver.user_agent.clone())
+    args.push("--max-filesize")
+    args.push("${limit}")
+    if !post { args.push("--get") }
+    for field in fields {
+        let (name, value) = field
+        args.push("--data-urlencode")
+        args.push("${name}=${value}")
+    }
+    let result = try { run(resolver.tools.curl, args[..], limit, 16)? } catch {
+        _ => fail Error.Provider { message: "provider request failed" },
+    }
+    check_cancel(token)?
+    move result
+}
+
+pub fn normalize(raw: str) -> str {
+    let out = ""
+    for c in std.text.lower(raw).chars() {
+        if c < 768 || c > 879 { std.text.push_char(mut out, c) }
+    }
+    out.replace("ё", "е").trim()
+}
+
+priv fn words(value: str) -> Vec<str> {
+    let flat = ""
+    for c in value.chars() {
+        if std.text.is_alphanumeric(c) { std.text.push_char(mut flat, c) }
+        else { flat.push(" ") }
+    }
+    std.text.split_whitespace(flat)
+}
+
+pub fn artists_related(actual: str, expected: str) -> bool {
+    let a = normalize(clean_artist(actual))
+    let b = normalize(clean_artist(expected))
+    if a.is_empty() || b.is_empty() || a.contains(b) || b.contains(a) { return true }
+    let credits = words(a)
+    let expected_words = words(b)
+    let joiners: Vec<str> = ["and", "the", "feat", "featuring", "with", "vs"]
+    for name in expected_words {
+        if name.len() >= 3 && !joiners.contains(name) && credits.contains(name) { return true }
+    }
+    false
+}
+
+priv fn same_artist(actual: str, expected: str) -> bool {
+    let b = normalize(clean_artist(expected))
+    b.is_empty() || normalize(clean_artist(actual)) == b
+}
+
+priv fn matching_title(actual: str, expected: str) -> bool {
+    let a = normalize(actual)
+    let b = normalize(expected)
+    if a.is_empty() || b.is_empty() { return false }
+    if a.contains(b) { return true }
+    b.contains(a) && std.text.grapheme_count(a) * 5 >= std.text.grapheme_count(b) * 3
+}
+
+pub fn clean_artist(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() > 8 && std.text.lower(trimmed).ends_with(" - topic") {
+        return trimmed[..trimmed.len() - 8].trim()
+    }
+    move trimmed
+}
+
+priv fn release_date(raw: str) -> str {
+    if raw.len() == 4 && year(raw).is_some() { return raw.clone() }
+    if raw.len() == 7 && valid_iso_date("${raw}-01") { return raw.clone() }
+    if raw.len() >= 10 && raw.is_char_boundary(10) && valid_iso_date(raw[..10]) { return raw[..10].clone() }
+    ""
+}
+
+priv fn valid_iso_date(date: str) -> bool {
+    try { std.time.parse_rfc3339("${date}T00:00:00Z")?; true } catch { std.Malformed => false }
+}
+
+pub fn Metadata.release_year(metadata: Metadata) -> str {
+    let date = metadata.release_date
+    if year(date).is_none() { return "" }
+    date[..4].clone()
+}
+
+priv fn now() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+}
+
+pub fn Resolver.itunes(r: Resolver, query: str, artist: str, title: str, token: CancellationToken) -> Metadata
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let bytes = request(r, r.endpoints.itunes, [("term", query.clone()), ("entity", "song"), ("limit", "10")],
+        false, 8 * 1024 * 1024, token)?
+    let doc = parse(bytes[..])?
+    if doc.root().get("results") is .Some(results) {
+        let tracks = results.elems()
+        while tracks.next(results) is .Some(track) {
+            let found_title = text(track, "trackName")
+            let found_artist = text(track, "artistName")
+            if found_title.is_empty() || !matching_title(found_title, title) || !same_artist(found_artist, artist) { continue }
+            return Metadata {
+                title: move found_title, artist: move found_artist, album: text(track, "collectionName"),
+                genre: text(track, "primaryGenreName"), release_date: release_date(text(track, "releaseDate")),
+                cover_url: text(track, "artworkUrl100").replace("100x100bb", "1400x1400bb"),
+                provider: "iTunes API", fetched_at: now(),
+            }
+        }
+    }
+    fail Error.NoMatch
+}
+
+priv fn cover(r: Resolver, kind: str, id: str, token: CancellationToken) -> str
+    needs { std.sys.Process } fails { Error } {
+    if id.is_empty() { return "" }
+    let escaped = ""
+    std.url.encode_component(mut escaped, id)
+    let endpoint = "${r.endpoints.covers}/${kind}/${escaped}"
+    let bytes = try { request(r, endpoint, [], false, 8 * 1024 * 1024, token)? } catch {
+        Error.Cancelled => fail Error.Cancelled,
+        Error.Provider { .. } | Error.Invalid { .. } => return "",
+        error => fail error,
+    }
+    let doc = try { parse(bytes[..])? } catch {
+        Error.Invalid { .. } => return "",
+        error => fail error,
+    }
+    let candidate = ""
+    if doc.root().get("images") is .Some(images) {
+        let items = images.elems()
+        while items.next(images) is .Some(image) {
+            if image.get("approved") is .Some(v) && v.as_bool() is .Some(false) { continue }
+            let link = text(image, "image")
+            if link.is_empty() { continue }
+            if image.get("front") is .Some(v) && v.as_bool() is .Some(true) { return move link }
+            if candidate.is_empty() { candidate = move link }
+        }
+    }
+    move candidate
+}
+
+pub fn Resolver.musicbrainz(mut r: Resolver, query: str, artist: str, title: str, token: CancellationToken) -> Metadata
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    check_cancel(token)?
+    let current = std.time.wall_ns()
+    if r.musicbrainz_start is .Some(last) && current >= last && current - last < 1000000000 {
+        std.time.sleep(std.time.millis((1000000000 - (current - last) + 999999) / 1000000))
+    }
+    r.musicbrainz_start = .Some(std.time.wall_ns())
+    let bytes = request(r, r.endpoints.musicbrainz, [("query", query.clone()), ("fmt", "json"), ("limit", "10")],
+        false, 8 * 1024 * 1024, token)?
+    let doc = parse(bytes[..])?
+    if doc.root().get("recordings") is .Some(recordings) {
+        let items = recordings.elems()
+        while items.next(recordings) is .Some(rec) {
+            let found_title = text(rec, "title")
+            if found_title.is_empty() || !matching_title(found_title, title) { continue }
+            let found_artist = ""
+            let matches = artist.trim().is_empty()
+            if rec.get("artist-credit") is .Some(credits) {
+                let names = credits.elems()
+                while names.next(credits) is .Some(credit) {
+                    let name = text(credit, "name")
+                    matches = matches || same_artist(name, artist)
+                    found_artist.push(name)
+                    found_artist.push(text(credit, "joinphrase"))
+                }
+            }
+            if !matches { continue }
+            let metadata = Metadata { title: move found_title, artist: move found_artist,
+                provider: "MusicBrainz API", fetched_at: now() }
+            if rec.get("releases") is .Some(releases) && releases.at(0) is .Some(release) {
+                metadata.album = text(release, "title")
+                metadata.release_date = release_date(text(release, "date"))
+                metadata.cover_url = cover(r, "release", text(release, "id"), token)?
+            }
+            return move metadata
+        }
+    }
+    fail Error.NoMatch
+}
+
+pub fn Resolver.shazam(r: Resolver, path: str, token: CancellationToken) -> Metadata
+    needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
+    check_cancel(token)?
+    let client = try { shazam.Client.new(shazam.Config { ffmpeg: r.tools.ffmpeg.clone(), curl: r.tools.curl.clone(),
+        recognition_url: r.endpoints.shazam_recognition.clone(), timeout_seconds: 15, attempts: 1 })? } catch {
+        _ => fail Error.Provider { message: "could not configure Shazam" },
+    }
+    let response = try { client.recognize_file(path)? } catch {
+        _ => fail Error.Provider { message: "Shazam recognition failed" },
+    }
+    check_cancel(token)?
+    let doc = try { response.document()? } catch { _ => fail Error.Provider { message: "invalid Shazam response" } }
+    let .Some(track) = shazam.recognition_track(doc) else { fail Error.NoMatch }
+    if track.title.is_empty() || track.subtitle.is_empty() { fail Error.NoMatch }
+    let result = Metadata { title: track.title.clone(), artist: track.subtitle.clone(), cover_url: track.photo_url.clone(),
+        provider: "Shazam", fetched_at: now() }
+    if doc.root().get("track") is .Some(full) {
+        if full.get("genres") is .Some(genres) { result.genre = text(genres, "primary") }
+        if full.get("sections") is .Some(sections) {
+            let items = sections.elems()
+            while items.next(sections) is .Some(section) {
+                if section.get("metadata") is .Some(fields) {
+                    let iter = fields.elems()
+                    while iter.next(fields) is .Some(field) {
+                        let name = std.text.lower(text(field, "title"))
+                        if name == "album" { result.album = text(field, "text") }
+                        if name == "released" { result.release_date = release_date(text(field, "text")) }
+                    }
+                }
+            }
+        }
+    }
+    move result
+}
+
+pub fn Resolver.acoustid(r: Resolver, path: str, token: CancellationToken) -> Metadata
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Error } {
+    check_cancel(token)?
+    if r.acoustid_client.is_empty() { fail Error.Provider { message: "provide an AcoustID application key" } }
+    let pcm = run(r.tools.ffmpeg, ["-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-i", "file:${path}",
+        "-map", "0:a:0", "-f", "s16le", "-ac", "1", "-ar", "11025", "pipe:1"], 90 * 1024 * 1024, 45)?
+    let fp = chromaprint.Context.new(.Test2)
+    let fingerprint = try {
+        fp.start(11025, 1)?
+        let offset = 0u64
+        while offset < pcm.len() {
+            let end = std.num.min(offset + 65536, pcm.len())
+            let samples = shazam.decode_pcm16le(pcm[offset..end])?
+            fp.feed(samples[..])?
+            offset = end
+        }
+        fp.finish()?
+        fp.fingerprint()?
+    } catch {
+        _ => fail Error.Invalid { message: "could not fingerprint PCM" },
+    }
+    let duration = pcm.len() / 22050
+    let key = "${duration}:${fingerprint}"
+    check_cancel(token)?
+    if cached_metadata(r.cache, "acoustid", key) is .Some(cached) { return move cached }
+    let bytes = request(r, r.endpoints.acoustid, [("client", r.acoustid_client.clone()),
+        ("duration", "${duration}"), ("fingerprint", fingerprint.clone()), ("meta", "recordings releases releasegroups")],
+        true, 8 * 1024 * 1024, token)?
+    let doc = parse(bytes[..])?
+    if text(doc.root(), "status") != "ok" { fail Error.Provider { message: "AcoustID rejected lookup" } }
+    let score = 0.7
+    let result = Option.None<Metadata>
+    if doc.root().get("results") is .Some(results) {
+        let items = results.elems()
+        while items.next(results) is .Some(item) {
+            let rank = number(item, "score")
+            if rank < score || (rank == score && result.is_some()) { continue }
+            if item.get("recordings") is .Some(recordings) {
+                let iter = recordings.elems()
+                while iter.next(recordings) is .Some(rec) {
+                    let title = text(rec, "title")
+                    if title.is_empty() { continue }
+                    score = rank
+                    result = .Some(acoustic_record(r, rec, title, token)?)
+                    break
+                }
+            }
+        }
+    }
+    let .Some(found) = result else { fail Error.NoMatch }
+    cache_put(r.cache, "acoustid", key, found.json(), 30)
+    move found
+}
+
+priv fn acoustic_record(r: Resolver, rec: std.json.DocNode, title: str, token: CancellationToken) -> Metadata
+    needs { std.sys.Process, std.sys.Clock } fails { Error } {
+    let metadata = Metadata { title: title.clone(), provider: "AcoustID / MusicBrainz", fetched_at: now() }
+    if rec.get("artists") is .Some(artists) {
+        let names = artists.elems()
+        while names.next(artists) is .Some(a) {
+            let name = text(a, "name")
+            if name.is_empty() { continue }
+            if !metadata.artist.is_empty() { metadata.artist.push(", ") }
+            metadata.artist.push(name)
+        }
+    }
+    let release_id = ""
+    if rec.get("releases") is .Some(releases) && releases.at(0) is .Some(release) {
+        metadata.album = text(release, "title")
+        release_id = text(release, "id")
+        if release.get("date") is .Some(date) {
+            let y = uint(number(date, "year"))
+            let m = uint(number(date, "month"))
+            let d = uint(number(date, "day"))
+            if y > 0 {
+                metadata.release_date = "${y}"
+                if m > 0 && m <= 12 {
+                    metadata.release_date.push(if m < 10 { "-0${m}" } else { "-${m}" })
+                    if d > 0 && d <= 31 { metadata.release_date.push(if d < 10 { "-0${d}" } else { "-${d}" }) }
+                }
+            }
+        }
+    }
+    metadata.release_date = release_date(metadata.release_date)
+    if !release_id.is_empty() { metadata.cover_url = cover(r, "release", release_id, token)? }
+    if rec.get("releasegroups") is .Some(groups) && groups.at(0) is .Some(group) {
+        if metadata.album.is_empty() { metadata.album = text(group, "title") }
+        if release_id.is_empty() { metadata.cover_url = cover(r, "release-group", text(group, "id"), token)? }
+    }
+    move metadata
+}
+
+pub fn Resolver.artwork(r: Resolver, url: str, token: CancellationToken) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    check_cancel(token)?
+    let limit = 20u64 * 1024 * 1024
+    if cache_get(r.cache, "artwork", url, limit) is .Some(cached) { return move cached }
+    let bytes = request(r, url, [], false, limit, token)?
+    cache_put_bytes(r.cache, "artwork", url, bytes[..], 30)
+    move bytes
+}
+
+pub fn Resolver.identify(r: Resolver, path: str, token: CancellationToken,
+    accept: (Metadata) -> bool) -> Recognition
+    needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error, std.sys.IoError } {
+    check_cancel(token)?
+    let key = if r.cache.root.is_empty() { "" } else { file_key(path)? }
+    let result = Recognition {}
+    let acoustic = cached_metadata(r.cache, "shazam", key)
+    if acoustic.is_none() {
+        acoustic = try { .Some(r.shazam(path, token)?) } catch {
+            Error.Cancelled => fail Error.Cancelled,
+            Error.NoMatch => .None,
+            Error.Provider { .. } => { result.incomplete = true; .None },
+            error => fail error,
+        }
+        if acoustic is .Some(found) { cache_put(r.cache, "shazam", key, found.json(), 30) }
+    }
+    if acoustic is .Some(found) && accept(found) {
+        result.metadata = .Some(found.clone())
+        return move result
+    }
+    if r.acoustid_client.is_empty() { return move result }
+    let fingerprint: Option<Metadata> = try { .Some(r.acoustid(path, token)?) } catch {
+        Error.Cancelled => fail Error.Cancelled,
+        Error.NoMatch => .None,
+        Error.Provider { .. } | Error.Tool { .. } | Error.Invalid { .. } => { result.incomplete = true; .None },
+        error => fail error,
+    }
+    if fingerprint is .Some(found) && accept(found) { result.metadata = .Some(found.clone()) }
+    move result
+}
+
+pub struct ResolveQuery {
+    pub text: str
+    pub artist: str
+    pub title: str
+}
+
+pub fn Resolver.resolve(mut r: Resolver, path: str, query: ResolveQuery, token: CancellationToken) -> Metadata
+    needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error, std.sys.IoError } {
+    check_cancel(token)?
+    let hash = if r.cache.root.is_empty() { "" } else { file_key(path)? }
+    let key_parts: Vec<str> = [hash.clone(), query.text.clone(), query.artist.clone(), query.title.clone()]
+    let key = std.json.encode(key_parts)
+    if cached_metadata(r.cache, "metadata", key) is .Some(known) { return move known }
+    let identity = r.identify(path, token, |found| artists_related(found.artist, query.artist))?
+    let result = Metadata { title: query.title.clone(), artist: query.artist.clone(), provider: "Raw fallback", fetched_at: now() }
+    let search = query.text.replace("_", " ")
+    let expected_artist = query.artist.clone()
+    let expected_title = query.title.clone()
+    if identity.metadata is .Some(found) {
+        result = found.clone()
+        expected_artist = found.artist.clone()
+        expected_title = found.title.clone()
+        search = "${expected_artist} ${expected_title}"
+    }
+    if result.cover_url.is_empty() {
+        let enriched: Option<Metadata> = try { .Some(r.itunes(search, expected_artist, expected_title, token)?) } catch {
+            Error.Cancelled => fail Error.Cancelled,
+            Error.NoMatch | Error.Provider { .. } | Error.Invalid { .. } => .None,
+            error => fail error,
+        }
+        if enriched.is_none() || (enriched is .Some(found) && found.cover_url.is_empty()) {
+            let alternate: Option<Metadata> = try { .Some(r.musicbrainz(search, expected_artist, expected_title, token)?) } catch {
+                Error.Cancelled => fail Error.Cancelled,
+                Error.NoMatch | Error.Provider { .. } | Error.Invalid { .. } => .None,
+            error => fail error,
+            }
+            if alternate is .Some(found) {
+                if enriched is .Some(existing) {
+                    let combined = existing.clone()
+                    combined.cover_url = found.cover_url.clone()
+                    enriched = .Some(move combined)
+                } else { enriched = .Some(found.clone()) }
+            }
+        }
+        if enriched is .Some(found) {
+            if identity.metadata.is_none() { result = found.clone() }
+            else {
+                result.cover_url = found.cover_url.clone()
+                if result.album.is_empty() { result.album = found.album.clone() }
+                if result.release_date.is_empty() { result.release_date = found.release_date.clone() }
+            }
+        }
+    }
+    if result.provider != "Raw fallback" { cache_put(r.cache, "metadata", key, result.json(), 7) }
+    move result
+}

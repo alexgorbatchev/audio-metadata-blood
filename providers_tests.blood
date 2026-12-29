@@ -1,0 +1,74 @@
+namespace audio_metadata
+
+test "loopback provider chain validates identity and caches metadata and artwork" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("audio-metadata-providers")?
+        defer std.r#test.TempDir.close(move temp)?
+        let cmd = std.sys.command("python3")
+        cmd.args = ["tests/provider_fixture.py"]
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+        })?
+        defer std.sys.IoChild.abort(move child)
+        let port = std.bytes.Bytes.new()
+        let read = child.read_stdout_within(mut port, 5000000000)?
+        assert read > 0
+        let base = "http://127.0.0.1:${port.to_str()?.trim()}"
+        let tools = Tools {}
+        let token = CancellationToken {}
+        let source = std.path.join(temp.path(), "recognize.flac")
+        generate(tools, source, "flac", "4.25")?
+        let cache_dir = std.path.join(temp.path(), "cache")
+        let resolver = Resolver {
+            user_agent: "Audio Metadata Test", acoustid_client: "fixture",
+            cache: Cache { root: cache_dir.clone() },
+            endpoints: Endpoints { itunes: "${base}/itunes", musicbrainz: "${base}/musicbrainz",
+                covers: "${base}/covers", acoustid: "${base}/acoustid", shazam_recognition: .Some("${base}/recognize") },
+        }
+        let itunes = resolver.itunes("Fixture & Tune", "Fixture Artist - Topic", "Fixture Tune", token)?
+        assert itunes.artist == "Fixture Artist"
+        assert itunes.release_date == "2024-08-09"
+        let result = resolver.resolve(source, ResolveQuery { text: "Fixture_Tune", artist: "Fixture Artist", title: "Fixture Tune" }, token)?
+        assert result.title == "Fixture Tune"
+        assert result.provider == "Shazam"
+        assert result.album == "Fixture Album"
+        assert result.release_date == "2024-08-09"
+        assert result.cover_url == "${base}/front"
+        let recognized = resolver.acoustid(source, token)?
+        assert recognized.title == "Fixture Tune"
+        assert recognized.artist == "Fixture Artist"
+        assert recognized.release_date == "2024-08-09"
+        let bytes = resolver.artwork(result.cover_url, token)?
+        assert bytes.len() > 8
+        let offline = Resolver { user_agent: "", cache: Cache { root: cache_dir.clone() } }
+        assert cached_metadata(offline.cache, "metadata", std.json.encode(
+            [file_key(source)?, "Fixture_Tune", "Fixture Artist", "Fixture Tune"].to_vec())) is .Some(_)
+        assert offline.artwork(result.cover_url, token)? == bytes
+        assert try { offline.artwork(result.cover_url, CancellationToken { cancelled: true })?; false } catch {
+            Error.Cancelled => true,
+            error => fail error,
+        }
+        let json = std.json.decode<Metadata>(result.json())?
+        assert json.cover_url == result.cover_url
+    }
+}
+
+test "cache namespaces and content identities survive a fresh caller" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("audio-metadata-cache")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.path.join(temp.path(), "cache")
+        let source = std.path.join(temp.path(), "source")
+        let cache = Cache { root: root.clone() }
+        std.sys.write_text(source, "synthetic first")?
+        let initial = file_key(source)?
+        assert cache.put_json("../provider", initial, "{\"answer\":true}", 7)?
+        let fresh = Cache { root: root.clone() }
+        assert fresh.get_json("../provider", initial) is .Some("{\"answer\":true}")
+        assert fresh.get_json("provider", initial).is_none()
+        std.sys.write_text(source, "synthetic next!")?
+        assert file_key(source)? != initial
+        assert fresh.get_json("../provider", file_key(source)?).is_none()
+        assert Cache {}.get_json("../provider", initial).is_none()
+    }
+}

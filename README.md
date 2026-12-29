@@ -1,0 +1,62 @@
+# audio-metadata-blood
+
+Inspect local recordings, resolve recording metadata, and edit audio tags. The library is a Blood port of the MIT-licensed [audio-metadata crate in fetch-track-cli](https://github.com/alexgorbatchev/fetch-track-cli/tree/main/crates/audio-metadata).
+
+## Install
+
+Use Blood 0.0.25, FFmpeg and FFprobe 6 or newer, curl 8.4 or newer, and the POSIX `link` utility. Add the dependency and its transitive capability grants to your package manifest, substitute the full commit you want to use, and run `blood pkg lock`.
+
+```blood
+deps: [
+    Dep {
+        name: "audio_metadata"
+        source: .Git { url: "https://github.com/alexgorbatchev/audio-metadata-blood.git", rev: "<commit SHA>" }
+        caps: [.Process, .Fs, .Env, .Clock, .Random]
+    }
+]
+grants: [
+    Grant { via: ["audio_metadata", "cli_deps"], caps: [.Fs, .Env, .Process] },
+    Grant { via: ["audio_metadata", "shazam"], caps: [.Process, .Fs, .Env, .Clock, .Random] },
+    Grant { via: ["audio_metadata", "chromaprint", "audio"], caps: [.Fs] },
+]
+```
+
+## Inspect and edit
+
+```blood
+let tools = audio_metadata.Tools {}
+let token = audio_metadata.CancellationToken {}
+let info = audio_metadata.inspect(tools, source, token)?
+let json = info.json()
+let destination = audio_metadata.write(tools, source, target, audio_metadata.TagUpdate {
+    title: .Some("New title"),
+}, token)?
+```
+
+- `inspect` reports the first audio stream, merged tags with container precedence, and attached artwork dimensions. `Inspection.json()` uses the same field names as the Rust crate, including `path`, `duration_seconds`, `bit_rate_kbps`, `sample_rate_hz`, `bpm`, `tags`, and the artwork fields.
+- `write` edits MP3, M4A, FLAC, Opus, and Vorbis Ogg files. `.None` leaves a tag alone, and `.Some("")` clears it. `apply` uses metadata and provenance to create a filename and comment, and `clean_output` publishes a byte-for-byte copy under a cleaned name. Both number occupied filenames.
+- `square_art` accepts bounded JPEG, PNG, and WebP input and center-crops it to a 1400 × 1400 JPEG. Pass original image bytes in `TagUpdate.artwork` or to `apply`.
+- `Tools.managed` checks for executables through `cli_deps` without installing them. `Tools` also accepts explicit paths for FFmpeg, FFprobe, and curl.
+
+New targets are published with a no-clobber hard link from a private staging directory on the same filesystem. Pass the same path for both arguments to replace the source atomically. The directory must support hard links for newly named output. The caller owns source removal after a successful copy. Paths are UTF-8 strings. Publication is atomic for readers of the destination, with no power-loss durability guarantee.
+
+Ogg and Opus edits rewrite native comment packets while retaining audio packet data and granule positions. The writer expects a Vorbis or Opus identification header on the first page and a contiguous comment packet. MP3, M4A, and FLAC use FFmpeg stream copy, so tag and picture round-tripping in those formats depends on what the muxer supports.
+
+## Resolve metadata
+
+Construct a `Resolver` with an application `user_agent`, optional `acoustid_client` application key, `Tools`, `Endpoints`, and `Cache`. An empty cache root disables disk operations, and an empty AcoustID key skips AcoustID in the fallback chain.
+
+- `identify` tries Shazam and then AcoustID and applies the caller's acceptance predicate. `Recognition.incomplete` indicates a configured provider could not answer.
+- `resolve(path, ResolveQuery { text, artist, title }, token)` enriches acoustic matches with iTunes and MusicBrainz. The last fallback uses the caller's artist and title. `Metadata.json()` preserves the Rust field names, including `release_date`, `cover_url`, `audio_source_url`, and the RFC 3339 `fetched_at`.
+- `shazam`, `acoustid`, `itunes`, and `musicbrainz` can be called directly. `artwork` returns bounded image bytes. Configure loopback endpoints to exercise the same code without contacting live providers.
+- `Cache.get_json`, `Cache.put_json`, and `file_key` support caller-managed JSON entries and content identity. Resolver entries expire after seven days. Shazam, AcoustID, and artwork entries expire after thirty days. Missing, expired, or unreadable entries are cache misses.
+
+Calls are synchronous and subprocesses have fixed deadlines. `CancellationToken` is a preflight flag checked before provider work, cache reads, and publishing. It cannot interrupt a subprocess after it starts. Identity matching lowercases Unicode and filters common combining marks. Applications that require canonical Unicode decomposition should normalize their input first.
+
+## Develop
+
+Install Blood 0.0.25, Clang, FFmpeg, FFprobe, curl, Python 3, and just. Run `just setup` and `just check`. The native tests generate audio and images locally and exercise metadata providers on an ephemeral loopback socket.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
