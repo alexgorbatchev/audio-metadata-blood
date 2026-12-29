@@ -4,9 +4,9 @@ Package {
     caps: [.Process, .Fs, .Env, .Clock, .Random]
     test_caps: [.Process, .Fs, .Env, .Clock, .Random, .Net, .Scheduler]
     deps: [
-        Dep { name: "chromaprint", source: .Git { url: "https://github.com/alexgorbatchev/chromaprint-blood.git", rev: "a41130469afb70533914dc4fd8c1ff529aca793c" } },
+        Dep { name: "chromaprint", source: .Git { url: "https://github.com/alexgorbatchev/chromaprint-blood.git", rev: "fa99155eb2f1df484bcca81f4faa8295c7d8b451" } },
         Dep { name: "cli_deps", source: .Git { url: "https://github.com/alexgorbatchev/cli-deps-blood.git", rev: "6270b8e7bbba5d5b724229c36829f9bff1c90d17" }, caps: [.Fs, .Env, .Process] },
-        Dep { name: "shazam", source: .Git { url: "https://github.com/alexgorbatchev/shazam-blood.git", rev: "9c78c53babf7f0082c14560718b06babc37dfe62" }, caps: [.Process, .Clock, .Random, .Fs, .Env] },
+        Dep { name: "shazam", source: .Git { url: "https://github.com/alexgorbatchev/shazam-blood.git", rev: "a64dcfc7a086d8ffe9286288f8313fff6f495d65" }, caps: [.Process, .Clock, .Random, .Fs, .Env] },
     ]
     grants: [
     ]
