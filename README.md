@@ -49,7 +49,7 @@ Construct a `Resolver` with an application `user_agent`, optional `acoustid_clie
 
 - `identify` tries Shazam and then AcoustID and applies the caller's acceptance predicate. `Recognition.incomplete` indicates a configured provider could not answer.
 - `resolve(path, ResolveQuery { text, artist, title }, token)` enriches acoustic matches with iTunes and MusicBrainz. The last fallback uses the caller's artist and title. `Metadata.json()` preserves the Rust field names, including `release_date`, `cover_url`, `audio_source_url`, and the RFC 3339 `fetched_at`.
-- `shazam`, `acoustid`, `itunes`, and `musicbrainz` can be called directly. `artwork` returns bounded image bytes. Configure loopback endpoints to exercise the same code without contacting live providers.
+- `shazam`, `acoustid`, `itunes`, and `musicbrainz` can be called directly. `artwork` returns bounded image bytes. Pass `true` as the optional refresh argument to fetch fresh artwork and replace the cached bytes on success. Configure loopback endpoints to exercise the same code without contacting live providers.
 - `Cache.get_json`, `Cache.put_json`, and `file_key` support caller-managed JSON entries and content identity. Resolver entries expire after seven days. Shazam, AcoustID, and artwork entries expire after thirty days. Missing, expired, or unreadable entries are cache misses.
 
 Calls are synchronous and subprocesses have fixed deadlines. `CancellationToken` is a preflight flag checked before provider work, cache reads, and publishing. It cannot interrupt a subprocess after it starts. Identity matching lowercases Unicode and filters common combining marks. Applications that require canonical Unicode decomposition should normalize their input first.

@@ -375,11 +375,11 @@ priv fn acoustic_record(r: Resolver, rec: std.json.DocNode, title: str, token: C
     move metadata
 }
 
-pub fn Resolver.artwork(r: Resolver, url: str, token: CancellationToken) -> Vec<u8>
+pub fn Resolver.artwork(r: Resolver, url: str, token: CancellationToken, refresh: bool = false) -> Vec<u8>
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
     check_cancel(token)?
     let limit = 20u64 * 1024 * 1024
-    if cache_get(r.cache, "artwork", url, limit) is .Some(cached) { return move cached }
+    if !refresh && cache_get(r.cache, "artwork", url, limit) is .Some(cached) { return move cached }
     let bytes = request(r, url, [], false, limit, token)?
     cache_put_bytes(r.cache, "artwork", url, bytes[..], 30)
     move bytes

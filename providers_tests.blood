@@ -44,6 +44,11 @@ test "loopback provider chain validates identity and caches metadata and artwork
         assert cached_metadata(offline.cache, "metadata", std.json.encode(
             [file_key(source)?, "Fixture_Tune", "Fixture Artist", "Fixture Tune"].to_vec())) is .Some(_)
         assert offline.artwork(result.cover_url, token)? == bytes
+        let stale = [111u8]
+        assert cache_put_bytes(resolver.cache, "artwork", result.cover_url, stale, 30)
+        assert offline.artwork(result.cover_url, token)? == stale.to_vec()
+        assert resolver.artwork(result.cover_url, token, true)? == bytes
+        assert offline.artwork(result.cover_url, token)? == bytes
         assert try { offline.artwork(result.cover_url, CancellationToken { cancelled: true })?; false } catch {
             Error.Cancelled => true,
             error => fail error,
