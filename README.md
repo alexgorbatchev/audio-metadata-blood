@@ -4,7 +4,7 @@ Inspect local recordings, resolve recording metadata, and edit audio tags. The l
 
 ## Install
 
-Use Blood 0.0.25, FFmpeg and FFprobe 6 or newer, and curl 8.4 or newer. Add the dependency and its transitive capability grants to your package manifest, substitute the full commit you want to use, and run `blood pkg lock`.
+Use Blood 0.0.26, FFmpeg and FFprobe 6 or newer, and curl 8.4 or newer. Add the dependency and its transitive capability grants to your package manifest, substitute the full commit you want to use, and run `blood pkg lock`.
 
 ```blood
 deps: [
@@ -17,7 +17,6 @@ deps: [
 grants: [
     Grant { via: ["audio_metadata", "cli_deps"], caps: [.Fs, .Env, .Process] },
     Grant { via: ["audio_metadata", "shazam"], caps: [.Process, .Fs, .Env, .Clock, .Random] },
-    Grant { via: ["audio_metadata", "chromaprint", "audio"], caps: [.Fs] },
 ]
 ```
 
@@ -70,7 +69,7 @@ let image = resolver.artwork(url, token, true, .Some(cancel))?
 
 ## Develop
 
-Install Blood 0.0.25, Clang, FFmpeg, FFprobe, curl, Python 3, and just. Run `just setup` and `just check`. The native tests generate audio and images locally and exercise metadata providers on an ephemeral loopback socket.
+Install Blood 0.0.26, Clang, FFmpeg, FFprobe, curl, Python 3, and just. Run `just setup` and `just check`. The native tests generate audio and images locally and exercise metadata providers on an ephemeral loopback socket.
 
 The checked-in identity tables use Unicode 18.0.0 and its [data license](UNICODE-LICENSE.txt). To regenerate them, download `UnicodeData.txt` and `DerivedNormalizationProps.txt` from the [Unicode 18.0.0 database](https://www.unicode.org/Public/18.0.0/ucd/) into one directory, then run `uv run --no-project python scripts/generate_identity_unicode.py <ucd-directory> > identity_unicode_data.blood`.
 
