@@ -139,7 +139,7 @@ priv fn rewrite_comment(packet: [u8], opus: bool, update: TagUpdate, cover: str)
 }
 
 priv fn rewrite_pages(out: std.sys.AtomicFile, source: str, opus: bool, update: TagUpdate, cover: str,
-    token: CancellationToken) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    token: CancellationToken, cancel: Option<view std.tasks.CancelSource>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let length = std.sys.Fs.stat(source)?.len
     let fd = std.sys.Fs.open(source, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -161,7 +161,7 @@ priv fn rewrite_pages(out: std.sys.AtomicFile, source: str, opus: bool, update: 
     let packet = std.bytes.Bytes.new()
     let completed = false
     while at < length && !completed {
-        check_cancel(token)?
+        check_cancel(token, cancel)?
         let page = read_page(fd, at, crc[..])?
         at += 27 + page.segments.len() + page.body.len()
         original_sequence += 1
@@ -180,6 +180,7 @@ priv fn rewrite_pages(out: std.sys.AtomicFile, source: str, opus: bool, update: 
             let continued = false
             let finished = false
             while !finished {
+                check_cancel(token, cancel)?
                 let sizes = Vec.new<u8>()
                 let size = 0u64
                 while sizes.len() < 255 {
@@ -212,7 +213,7 @@ priv fn rewrite_pages(out: std.sys.AtomicFile, source: str, opus: bool, update: 
     }
     if !completed { fail malformed_ogg() }
     while at < length {
-        check_cancel(token)?
+        check_cancel(token, cancel)?
         let page = read_page(fd, at, crc[..])?
         at += 27 + page.segments.len() + page.body.len()
         if read_u32(page.header[..], 14) == serial {
@@ -229,10 +230,11 @@ priv fn rewrite_pages(out: std.sys.AtomicFile, source: str, opus: bool, update: 
     if at != length { fail malformed_ogg() }
 }
 
-priv fn write_ogg(source: str, staged: str, opus: bool, update: TagUpdate, cover: str, token: CancellationToken)
+priv fn write_ogg(source: str, staged: str, opus: bool, update: TagUpdate, cover: str, token: CancellationToken,
+    cancel: Option<view std.tasks.CancelSource> = .None)
     needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let out = std.sys.AtomicFile.create(staged, 0o600)?
-    try { rewrite_pages(out, source, opus, update, cover, token)? } catch {
+    try { rewrite_pages(out, source, opus, update, cover, token, cancel)? } catch {
         error => { std.sys.AtomicFile.abort(move out); fail error },
     }
     std.sys.AtomicFile.commit(move out)?

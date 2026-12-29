@@ -16,14 +16,21 @@ pub struct Tools {
     pub curl: str = "curl"
 }
 
-/// Checked before subprocesses and before publishing a staged file.
+/// Snapshot cancellation flag. Supply a CancelSource to an operation for live cancellation.
 @derive(Copy)
 pub struct CancellationToken {
     pub cancelled: bool = false
 }
 
-pub fn check_cancel(token: CancellationToken) fails { Error } {
+pub fn check_cancel(token: CancellationToken, cancel: Option<view std.tasks.CancelSource> = .None) fails { Error } {
     if token.cancelled { fail Error.Cancelled }
+    check_live(cancel)?
+}
+
+priv fn check_live(cancel: Option<view std.tasks.CancelSource>) fails { Error } {
+    if cancel is .Some(source) {
+        if source.is_cancelled() || std.tasks.scope_cancelled() { fail Error.Cancelled }
+    }
 }
 
 /// Resolve tools through the caller's managed dependency directory without installing.
@@ -35,13 +42,23 @@ pub fn Tools.managed(bin_dir: str) -> Tools
     Tools { ffmpeg: move ffmpeg, ffprobe: move ffprobe, curl: move curl }
 }
 
-priv fn run(program: str, args: [str], limit: u64, seconds: u64) -> Vec<u8>
+priv fn run(program: str, args: [str], limit: u64, seconds: u64,
+    cancel: Option<view std.tasks.CancelSource> = .None) -> Vec<u8>
     needs { std.sys.Process } fails { Error } {
     let cmd = std.sys.command(program)
     cmd.args = args.to_vec()
     cmd.timeout_ns = seconds * 1000000000
-    let output = try { std.sys.run_bytes(cmd, limit)? } catch {
-        _ => fail Error.Tool { message: "could not execute ${program}" },
+    check_live(cancel)?
+    let output = try {
+        if cancel.is_some() { capture(cmd, limit, cancel)? }
+        else { std.sys.run_bytes(cmd, limit)? }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            check_live(cancel)?
+            if cancel.is_some() && kind is .TimedOut { fail Error.Tool { message: "${program} timed out" } }
+            fail Error.Tool { message: "could not execute ${program}" }
+        },
+        _ => ?,
     }
     if output.timed_out { fail Error.Tool { message: "${program} timed out" } }
     if output.truncated { fail Error.Tool { message: "${program} exceeded its output limit" } }
@@ -93,10 +110,11 @@ priv fn parent(path: str) -> str {
     try { std.path.parent(path)? } catch { std.NotFound => "." }
 }
 
-priv fn probe(tools: Tools, path: str) -> Vec<u8> from {} needs { std.sys.Process } fails { Error } {
+priv fn probe(tools: Tools, path: str, cancel: Option<view std.tasks.CancelSource> = .None)
+    -> Vec<u8> from {} needs { std.sys.Process } fails { Error } {
     if path.is_empty() { fail Error.Invalid { message: "empty audio path" } }
     let args: Vec<str> = ["-v", "error", "-protocol_whitelist", "file,pipe",
         "-show_format", "-show_streams", "-print_format", "json", "file:${path}"]
-    let bytes = run(tools.ffprobe, args[..], 8 * 1024 * 1024, 30)?
+    let bytes = run(tools.ffprobe, args[..], 8 * 1024 * 1024, 30, cancel)?
     move bytes
 }

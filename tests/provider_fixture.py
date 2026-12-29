@@ -2,6 +2,8 @@
 
 import base64
 import json
+from pathlib import Path
+import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import TCPServer
 from urllib.parse import parse_qs, urlsplit
@@ -10,7 +12,10 @@ from urllib.parse import parse_qs, urlsplit
 class Fixture(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
-        if self.path == "/recognize":
+        if self.path == "/delayed-recognize" and len(sys.argv) == 2:
+            assert json.loads(body)["signature"]["uri"].startswith("data:audio/vnd.shazam.sig;base64,")
+            self.wait_for_disconnect("recognize")
+        elif self.path == "/recognize":
             request = json.loads(body)
             assert request["signature"]["uri"].startswith("data:audio/vnd.shazam.sig;base64,")
             self.reply(
@@ -53,7 +58,9 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urlsplit(self.path)
-        if url.path == "/itunes":
+        if url.path == "/delayed-artwork" and len(sys.argv) == 2:
+            self.wait_for_disconnect("artwork")
+        elif url.path == "/itunes":
             assert "term" in parse_qs(url.query)
             assert self.headers["User-Agent"] == "Audio Metadata Test"
             self.reply(
@@ -99,6 +106,19 @@ class Fixture(BaseHTTPRequestHandler):
             ), "image/png")
         else:
             self.send_error(404)
+
+    def wait_for_disconnect(self, name):
+        root = Path(sys.argv[1])
+        (root / f"{name}.started").touch()
+        self.connection.settimeout(5)
+        try:
+            closed = self.connection.recv(1) == b""
+        except ConnectionResetError:
+            closed = True
+        except TimeoutError:
+            closed = False
+        if closed:
+            (root / f"{name}.closed").touch()
 
     def reply(self, obj):
         self.reply_bytes(json.dumps(obj).encode(), "application/json")

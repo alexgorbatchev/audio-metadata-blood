@@ -4,7 +4,7 @@ Inspect local recordings, resolve recording metadata, and edit audio tags. The l
 
 ## Install
 
-Use Blood 0.0.25, FFmpeg and FFprobe 6 or newer, curl 8.4 or newer, and the POSIX `link` utility. Add the dependency and its transitive capability grants to your package manifest, substitute the full commit you want to use, and run `blood pkg lock`.
+Use Blood 0.0.25, FFmpeg and FFprobe 6 or newer, and curl 8.4 or newer. Add the dependency and its transitive capability grants to your package manifest, substitute the full commit you want to use, and run `blood pkg lock`.
 
 ```blood
 deps: [
@@ -52,7 +52,21 @@ Construct a `Resolver` with an application `user_agent`, optional `acoustid_clie
 - `shazam`, `acoustid`, `itunes`, and `musicbrainz` can be called directly. `artwork` returns bounded image bytes. Pass `true` as the optional refresh argument to fetch fresh artwork and replace the cached bytes on success. Configure loopback endpoints to exercise the same code without contacting live providers.
 - `Cache.get_json`, `Cache.put_json`, and `file_key` support caller-managed JSON entries and content identity. Resolver entries expire after seven days. Shazam, AcoustID, and artwork entries expire after thirty days. Missing, expired, or unreadable entries are cache misses.
 
-Calls are synchronous and subprocesses have fixed deadlines. `CancellationToken` is a preflight flag checked before provider work, cache reads, and publishing. It cannot interrupt a subprocess after it starts. Identity matching lowercases Unicode and filters common combining marks. Applications that require canonical Unicode decomposition should normalize their input first.
+Identity matching lowercases Unicode and filters common combining marks. Applications that require canonical Unicode decomposition should normalize their input first.
+
+## Cancel active work
+
+`CancellationToken { cancelled: true }` cancels at entry. For cancellation during a synchronous call, pass a caller-owned `std.tasks.CancelSource` as the final optional argument. The caller can cancel it from another task or thread and closes it after all users finish. A CLI can forward signals from its own signal watcher.
+
+```blood
+let cancel = std.tasks.CancelSource.new()
+defer std.tasks.CancelSource.close(move cancel)
+let token = audio_metadata.CancellationToken {}
+let info = audio_metadata.inspect(tools, source, token, .Some(cancel))?
+let image = resolver.artwork(url, token, true, .Some(cancel))?
+```
+
+`inspect`, `square_art`, `write`, `apply`, `clean_output`, and the resolver methods accept the same optional source. Active FFmpeg, FFprobe, and curl processes use an owned process group. Cancellation terminates the group and returns `Error.Cancelled`. Before publishing a staged audio file, the writer checks the atomic cancellation flag. If cancellation wins, it removes the staging directory and leaves the source and destination alone. If publication wins, it completes the filesystem operation and returns its result. A later cancellation leaves committed files in place.
 
 ## Develop
 

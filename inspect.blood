@@ -30,10 +30,11 @@ pub struct Inspection {
 
 pub fn Inspection.json(info: Inspection) -> str { std.json.encode(info) }
 
-pub fn inspect(tools: Tools, path: str, token: CancellationToken) -> Inspection
+pub fn inspect(tools: Tools, path: str, token: CancellationToken,
+    cancel: Option<view std.tasks.CancelSource> = .None) -> Inspection
     needs { std.sys.Process } fails { Error } {
-    check_cancel(token)?
-    let bytes = probe(tools, path)?
+    check_cancel(token, cancel)?
+    let bytes = probe(tools, path, cancel)?
     let doc = parse(bytes[..])?
     let root = doc.root()
     let result = Inspection { path: path.clone(), filename: basename(path) }
@@ -78,7 +79,7 @@ pub fn inspect(tools: Tools, path: str, token: CancellationToken) -> Inspection
     result.label = tag(result.tags, ["label", "publisher", "tpub"])
     result.composer = tag(result.tags, ["composer", "tcom"])
     result.remixer = tag(result.tags, ["remixer", "remixed_by", "tpe4"])
-    check_cancel(token)?
+    check_cancel(token, cancel)?
     move result
 }
 

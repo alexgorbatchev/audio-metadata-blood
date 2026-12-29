@@ -63,8 +63,9 @@ priv fn check_cover_size(bytes: [u8]) fails { Error } {
     }
 }
 
-priv fn cover_info(tools: Tools, image: str) -> CoverInfo needs { std.sys.Process } fails { Error } {
-    let probe_bytes = probe(tools, image)?
+priv fn cover_info(tools: Tools, image: str, cancel: Option<view std.tasks.CancelSource>)
+    -> CoverInfo needs { std.sys.Process } fails { Error } {
+    let probe_bytes = probe(tools, image, cancel)?
     let doc = parse(probe_bytes[..])?
     let .Some(streams) = doc.root().get("streams") else { fail Error.Invalid { message: "missing artwork stream" } }
     let .Some(stream) = streams.at(0) else { fail Error.Invalid { message: "missing artwork stream" } }
@@ -79,43 +80,45 @@ priv fn cover_info(tools: Tools, image: str) -> CoverInfo needs { std.sys.Proces
     CoverInfo { codec: move codec, width: uint(width), height: uint(height) }
 }
 
-pub fn square_art(tools: Tools, bytes: [u8], token: CancellationToken) -> Vec<u8>
+pub fn square_art(tools: Tools, bytes: [u8], token: CancellationToken,
+    cancel: Option<view std.tasks.CancelSource> = .None) -> Vec<u8>
     needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env } fails { Error, std.sys.IoError } {
-    check_cancel(token)?
+    check_cancel(token, cancel)?
     check_cover_size(bytes)?
     let dir = stage(std.sys.temp_dir())?
     defer remove_stage(dir)
     let image = std.path.join(dir, "image")
     std.sys.Fs.write(image, bytes.to_vec())?
-    cover_info(tools, image)?
+    cover_info(tools, image, cancel)?
     let output = run(tools.ffmpeg, ["-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
         "-threads", "1", "-i", "file:${image}", "-map", "0:v:0", "-frames:v", "1",
         "-vf", "scale=1400:1400:force_original_aspect_ratio=increase:flags=lanczos,crop=1400:1400,setsar=1",
-        "-threads", "1", "-c:v", "mjpeg", "-q:v", "2", "-f", "image2pipe", "pipe:1"], 20 * 1024 * 1024, 30)?
-    check_cancel(token)?
+        "-threads", "1", "-c:v", "mjpeg", "-q:v", "2", "-f", "image2pipe", "pipe:1"], 20 * 1024 * 1024, 30, cancel)?
+    check_cancel(token, cancel)?
     move output
 }
 
-priv fn stage_cover(tools: Tools, image: str, bytes: [u8], prepared: bool, token: CancellationToken) -> CoverInfo
+priv fn stage_cover(tools: Tools, image: str, bytes: [u8], prepared: bool, token: CancellationToken,
+    cancel: Option<view std.tasks.CancelSource>) -> CoverInfo
     needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env } fails { Error, std.sys.IoError } {
     if !prepared {
-        std.sys.Fs.write(image, square_art(tools, bytes, token)?)?
+        std.sys.Fs.write(image, square_art(tools, bytes, token, cancel)?)?
         return CoverInfo { codec: "mjpeg", width: 1400, height: 1400, depth: 24 }
     }
-    check_cancel(token)?
+    check_cancel(token, cancel)?
     check_cover_size(bytes)?
     let codec = if std.bytes.starts_with(bytes, [255u8, 216, 255]) { "mjpeg" }
         else if std.bytes.starts_with(bytes, [137u8, 80, 78, 71, 13, 10, 26, 10]) { "png" }
         else { fail Error.Invalid { message: "prepared artwork must be a JPEG or PNG" } }
     std.sys.Fs.write(image, bytes.to_vec())?
-    let info = cover_info(tools, image)?
+    let info = cover_info(tools, image, cancel)?
     if info.codec != codec { fail Error.Invalid { message: "prepared artwork does not match its file signature" } }
     // Decode a single frame to reject truncated or malformed pictures before publishing.
     let demuxer = if codec == "png" { "png_pipe" } else { "jpeg_pipe" }
     run(tools.ffmpeg, ["-nostdin", "-v", "error", "-xerror", "-abort_on", "empty_output",
         "-protocol_whitelist", "file,pipe", "-threads", "1", "-f", demuxer, "-i", "file:${image}",
-        "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"], 4096, 30)?
-    check_cancel(token)?
+        "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"], 4096, 30, cancel)?
+    check_cancel(token, cancel)?
     move info
 }
 
@@ -136,26 +139,23 @@ priv fn muxer(ext: str) -> str fails { Error } {
     }
 }
 
-priv fn local_operand(path: str) -> str {
-    if path.starts_with("/") { path.clone() } else { "./${path}" }
-}
-
-priv fn publish(staged: str, source: str, target: str, token: CancellationToken)
-    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+priv fn publish(staged: str, source: str, target: str, token: CancellationToken,
+    cancel: Option<view std.tasks.CancelSource>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let source_stat = std.sys.Fs.stat(source)?
     let fd = std.sys.Fs.open(staged, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.set_file_mode(fd, (source_stat.mode & 0o777u16).to_u32())?
-    check_cancel(token)?
+    let staged_path = std.path.OsPath.from_str(staged)
+    let target_path = std.path.OsPath.from_str(target)
+    // The atomic cancellation read decides this publication. A request after
+    // this point applies to later operations, even if the filesystem call is still running.
+    check_cancel(token, cancel)?
     if source == target {
         std.sys.Fs.rename(staged, target)?
     } else {
-        // POSIX link takes an exact destination operand and fails if it exists.
-        let _ = try { run("link", [local_operand(staged), local_operand(target)], 4096, 10)? } catch {
-            error => {
-                if destination_exists(target) { fail Error.Collision { path: target.clone() } }
-                fail error
-            },
+        try { std.sys.Fs.link_os(staged_path, target_path)? } catch {
+            std.sys.IoError { kind: .Exists, .. } => fail Error.Collision { path: target.clone() },
+            std.sys.IoError { kind, .. } => fail Error.Tool { message: kind.message() },
         }
     }
 }
@@ -197,9 +197,10 @@ priv fn picture_block(bytes: [u8], info: CoverInfo) -> str {
 }
 
 /// Stage in the destination filesystem. Only a successful publish changes the target.
-pub fn write(tools: Tools, source: str, target: str, update: TagUpdate, token: CancellationToken) -> str
+pub fn write(tools: Tools, source: str, target: str, update: TagUpdate, token: CancellationToken,
+    cancel: Option<view std.tasks.CancelSource> = .None) -> str
     needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env } fails { Error, std.sys.IoError } {
-    check_cancel(token)?
+    check_cancel(token, cancel)?
     if source != target && destination_exists(target) { fail Error.Collision { path: target.clone() } }
     if std.sys.Fs.lstat(source)?.kind != .File {
         fail Error.Invalid { message: "source must be a regular file" }
@@ -211,7 +212,7 @@ pub fn write(tools: Tools, source: str, target: str, update: TagUpdate, token: C
     let staged = std.path.join(dir, "audio")
     let picture_path = std.path.join(dir, "cover")
     let picture: Option<CoverInfo> = if update.artwork is .Some(artwork) {
-        .Some(stage_cover(tools, picture_path, artwork[..], update.prepared_artwork, token)?)
+        .Some(stage_cover(tools, picture_path, artwork[..], update.prepared_artwork, token, cancel)?)
     } else { .None }
     if ogg {
         let cover = ""
@@ -219,8 +220,8 @@ pub fn write(tools: Tools, source: str, target: str, update: TagUpdate, token: C
             let bytes = std.sys.Fs.read(picture_path)?
             cover = picture_block(bytes[..], info)
         }
-        write_ogg(source, staged, format == "opus", update, cover, token)?
-        publish(staged, source, target, token)?
+        write_ogg(source, staged, format == "opus", update, cover, token, cancel)?
+        publish(staged, source, target, token, cancel)?
         return target.clone()
     }
     let args: Vec<str> = ["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-i", "file:${source}"]
@@ -231,7 +232,7 @@ pub fn write(tools: Tools, source: str, target: str, update: TagUpdate, token: C
         args.push("-i")
         args.push("file:${picture_path}")
     }
-    let bytes = probe(tools, source)?
+    let bytes = probe(tools, source, cancel)?
     let doc = parse(bytes[..])?
     let .Some(streams) = doc.root().get("streams") else { fail Error.Invalid { message: "missing audio streams" } }
     let items = streams.elems()
@@ -261,8 +262,8 @@ pub fn write(tools: Tools, source: str, target: str, update: TagUpdate, token: C
     args.push("-f")
     args.push(format)
     args.push("file:${staged}")
-    run(tools.ffmpeg, args[..], 1024 * 1024, 90)?
-    publish(staged, source, target, token)?
+    run(tools.ffmpeg, args[..], 1024 * 1024, 90, cancel)?
+    publish(staged, source, target, token, cancel)?
     target.clone()
 }
 
@@ -271,7 +272,8 @@ priv fn numbered(dir: str, stem: str, ext: str, n: u64) -> str {
 }
 
 pub fn apply(tools: Tools, source: str, metadata: Metadata, out_dir: str, artwork: Option<Vec<u8>>,
-    token: CancellationToken) -> str
+    token: CancellationToken,
+    cancel: Option<view std.tasks.CancelSource> = .None) -> str
     needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env } fails { Error, std.sys.IoError } {
     let ext = extension(source)
     if ext.is_empty() { fail Error.Invalid { message: "audio file has no extension" } }
@@ -288,7 +290,7 @@ pub fn apply(tools: Tools, source: str, metadata: Metadata, out_dir: str, artwor
     for n in 0u64..1000 {
         let dest = numbered(out_dir, stem, ext, n)
         if dest != source && destination_exists(dest) { continue }
-        try { return write(tools, source, dest, update, token)? } catch {
+        try { return write(tools, source, dest, update, token, cancel)? } catch {
             Error.Collision { .. } => continue,
             error => fail error,
         }
@@ -300,9 +302,10 @@ priv fn when_known(value: str) -> Option<str> {
     if value.is_empty() { .None } else { .Some(value.clone()) }
 }
 
-pub fn clean_output(source: str, out_dir: str, token: CancellationToken) -> str
-    needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { Error, std.sys.IoError } {
-    check_cancel(token)?
+pub fn clean_output(source: str, out_dir: str, token: CancellationToken,
+    cancel: Option<view std.tasks.CancelSource> = .None) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { Error, std.sys.IoError } {
+    check_cancel(token, cancel)?
     if std.sys.Fs.lstat(source)?.kind != .File { fail Error.Invalid { message: "source must be a regular file" } }
     let ext = extension(source)
     let name = basename(source)
@@ -316,7 +319,7 @@ pub fn clean_output(source: str, out_dir: str, token: CancellationToken) -> str
     for n in 0u64..1000 {
         let dest = numbered(out_dir, stem, suffix, n)
         if destination_exists(dest) { continue }
-        try { publish(staged, source, dest, token)?; return move dest } catch {
+        try { publish(staged, source, dest, token, cancel)?; return move dest } catch {
             Error.Collision { .. } => continue,
             error => fail error,
         }

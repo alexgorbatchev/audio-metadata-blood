@@ -1,0 +1,51 @@
+namespace audio_metadata
+
+priv const CANCEL_POLL_NS: u64 = 20000000
+
+priv fn capture(cmd: std.sys.Command, limit: u64, cancel: Option<view std.tasks.CancelSource>)
+    -> std.sys.BytesOutput from {} needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let deadline = std.perf.now_ns().saturating_add(cmd.timeout_ns)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    })?
+    defer std.sys.IoChild.abort(move child)
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let stdout_eof = false
+    let stderr_eof = false
+    while !stdout_eof || !stderr_eof {
+        check_live(cancel)?
+        let remaining = deadline.saturating_sub(std.perf.now_ns())
+        if remaining == 0 { return std.sys.BytesOutput { status: .Unknown, stdout: [], timed_out: true } }
+        let slice = std.num.min(remaining, CANCEL_POLL_NS)
+        if !stdout_eof {
+            stdout_eof = try { child.read_stdout_within(mut stdout, slice)? == 0 } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => false,
+                error => fail error,
+            }
+        }
+        if !stderr_eof {
+            // Poll stderr after each stdout read, including bytes buffered by that read.
+            let wait = if stdout_eof { slice } else { 0u64 }
+            stderr_eof = try { child.read_stderr_within(mut stderr, wait)? == 0 } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => false,
+                error => fail error,
+            }
+        }
+        if stdout.len() > limit || stderr.len() > limit {
+            return std.sys.BytesOutput { status: .Unknown, stdout: [], truncated: true }
+        }
+    }
+    while true {
+        check_live(cancel)?
+        let remaining = deadline.saturating_sub(std.perf.now_ns())
+        if remaining == 0 { return std.sys.BytesOutput { status: .Unknown, stdout: [], timed_out: true } }
+        if child.wait_within(std.num.min(remaining, CANCEL_POLL_NS))? is .Some(status) {
+            check_live(cancel)?
+            return std.sys.BytesOutput {
+                status, stdout: std.bytes.Bytes.into_vec(move stdout), stderr: std.bytes.Bytes.into_vec(move stderr),
+            }
+        }
+    }
+    fail std.sys.IoError { kind: .Invalid, path: cmd.program.clone() }
+}

@@ -1,0 +1,173 @@
+namespace audio_metadata
+
+priv fn wait_marker(marker: str, timeout: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.perf.now_ns().saturating_add(timeout)
+    while std.perf.now_ns() < deadline {
+        if std.sys.Fs.exists(marker)? { return true }
+        std.time.sleep(std.time.millis(5))
+    }
+    false
+}
+
+priv fn cancel_at_marker(marker: str, source: std.tasks.CancelSource) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    defer source.cancel()
+    wait_marker(marker, 3000000000)?
+}
+
+test "live cancellation stops a remux process group and discards its partial staging" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("audio-metadata-cancel-remux")?
+        defer std.r#test.TempDir.close(move temp)?
+        let source = std.path.join(temp.path(), "source.flac")
+        let first = std.path.join(temp.path(), "first.flac")
+        let interrupted = std.path.join(temp.path(), "interrupted.flac")
+        let marker = std.path.join(temp.path(), "source.started")
+        let lock = std.path.join(temp.path(), "source.lock")
+        let tools = Tools {}
+        let stub = Tools { ffmpeg: "tests/stalled_remux.py" }
+        let token = CancellationToken {}
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        generate(tools, source, "flac", "1")?
+        let original = std.sys.Fs.read(source)?
+        let update = TagUpdate { title: .Some("Completed") }
+        assert write(tools, source, first, update, token, .Some(cancel))? == first
+        let published = std.sys.Fs.read(first)?
+        scope {
+            let worker = fork { cancel_at_marker(marker, cancel)? }
+            let start = std.perf.now_ns()
+            let failure = try {
+                write(stub, source, interrupted, TagUpdate {}, token, .Some(cancel))?
+                Option.None<Error>
+            } catch {
+                std.sys.IoError { kind, .. } => .Some(Error.Tool { message: kind.message() }),
+                error => .Some(error),
+            }
+            let elapsed = std.perf.now_ns() - start
+            assert std.tasks.Task.join(move worker)?
+            assert failure is .Some(Error.Cancelled {})
+            assert elapsed < 2500000000
+        }
+        let cmd = std.sys.command("python3")
+        cmd.args = ["tests/stalled_remux.py", "--unlocked", lock.clone()]
+        cmd.timeout_ns = 1000000000
+        // An advisory lock stays held while the descendant is alive, including
+        // if it detached its output. Killing only the parent cannot pass.
+        let deadline = std.perf.now_ns() + 1000000000
+        let released = false
+        while !released && std.perf.now_ns() < deadline {
+            released = std.sys.run_bytes(cmd, 4096)?.status is .Code { code: 0 }
+        }
+        assert released
+        assert !std.sys.Fs.exists(interrupted)?
+        assert std.sys.Fs.read(source)? == original
+        assert std.sys.Fs.read(first)? == published
+        for entry in std.sys.Fs.list(temp.path())? {
+            assert !entry.name.starts_with(".audio-metadata-")
+        }
+    }
+}
+
+test "precommit live cancellation protects both a new target and the source" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("audio-metadata-cancel-commit")?
+        defer std.r#test.TempDir.close(move temp)?
+        let source = std.path.join(temp.path(), "source")
+        let staged = std.path.join(temp.path(), "staged")
+        let target = std.path.join(temp.path(), "target")
+        std.sys.write_text(source, "original")?
+        std.sys.write_text(staged, "prepared")?
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        cancel.cancel()
+        for destination in [source.clone(), target.clone()] {
+            assert try {
+                publish(staged, source, destination, CancellationToken {}, .Some(cancel))?
+                false
+            } catch {
+                Error.Cancelled => true,
+                error => fail error,
+            }
+        }
+        assert std.sys.Fs.read_text(source)? == "original"
+        assert !std.sys.Fs.exists(target)?
+    }
+}
+
+test "live cancellation disconnects loopback artwork and Shazam identification" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("audio-metadata-cancel-http")?
+        defer std.r#test.TempDir.close(move temp)?
+        let cmd = std.sys.command("python3")
+        cmd.args = ["tests/provider_fixture.py", temp.path().clone()]
+        let server = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+        })?
+        defer std.sys.IoChild.abort(move server)
+        let port = std.bytes.Bytes.new()
+        assert server.read_stdout_within(mut port, 5000000000)? > 0
+        let base = "http://127.0.0.1:${port.to_str()?.trim()}"
+        let path = std.path.join(temp.path(), "recognize.flac")
+        generate(Tools {}, path, "flac", "4.25")?
+        let cache_dir = std.path.join(temp.path(), "cache")
+        let resolver = Resolver {
+            user_agent: "Audio Metadata Test", cache: Cache { root: cache_dir.clone() },
+            endpoints: Endpoints { shazam_recognition: .Some("${base}/delayed-recognize") },
+        }
+        let token = CancellationToken {}
+        for operation in ["artwork", "recognize"] {
+            let cancel = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cancel)
+            let started = std.path.join(temp.path(), "${operation}.started")
+            let closed = std.path.join(temp.path(), "${operation}.closed")
+            scope {
+                let worker = fork { cancel_at_marker(started, cancel)? }
+                let start = std.perf.now_ns()
+                let failure = try {
+                    if operation == "artwork" {
+                        resolver.artwork("${base}/delayed-artwork", token, true, .Some(cancel))?
+                    } else {
+                        resolver.identify(path, token, |_| true, .Some(cancel))?
+                    }
+                    Option.None<Error>
+                } catch {
+                    std.sys.IoError { kind, .. } => .Some(Error.Tool { message: kind.message() }),
+                    error => .Some(error),
+                }
+                let elapsed = std.perf.now_ns() - start
+                assert std.tasks.Task.join(move worker)?
+                assert failure is .Some(Error.Cancelled {})
+                assert elapsed < 2500000000
+            }
+            assert wait_marker(closed, 1000000000)?
+        }
+        assert !std.sys.Fs.exists(cache_dir)?
+    }
+}
+
+test "cancellable capture bounds both streams and retains tool diagnostics" {
+    provide { std.sys.Host } {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        for stream in ["stdout", "stderr"] {
+            let limited = try {
+                run("python3", ["-c", "import sys; sys.${stream}.write('x' * 1048576)"], 1024, 3, .Some(cancel))?
+                false
+            } catch {
+                Error.Tool { message } => message.contains("exceeded its output limit"),
+                error => fail error,
+            }
+            assert limited
+        }
+        let diagnostic = try {
+            run("python3", ["-c", "import sys; sys.exit('synthetic failure')"], 4096, 3, .Some(cancel))?
+            false
+        } catch {
+            Error.Tool { message } => message.trim() == "synthetic failure",
+            error => fail error,
+        }
+        assert diagnostic
+    }
+}
