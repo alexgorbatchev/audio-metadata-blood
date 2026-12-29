@@ -85,14 +85,6 @@ priv fn request(resolver: Resolver, endpoint: str, fields: [(str, str)], post: b
     move result
 }
 
-pub fn normalize(raw: str) -> str {
-    let out = ""
-    for c in std.text.lower(raw).chars() {
-        if c < 768 || c > 879 { std.text.push_char(mut out, c) }
-    }
-    out.replace("ё", "е").trim()
-}
-
 priv fn words(value: str) -> Vec<str> {
     let flat = ""
     for c in value.chars() {

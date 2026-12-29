@@ -1,0 +1,79 @@
+namespace audio_metadata
+
+/// Lowercase and trim a comparison key, ignoring Unicode combining marks.
+/// Canonical normalization keeps composed and decomposed spellings equivalent.
+pub fn normalize(raw: str) -> str {
+    if std.text.is_ascii(raw) { return std.text.ascii_lower_str(raw).trim() }
+
+    let out = ""
+    let tail: Option<u32> = .None
+    for c in std.text.lower(raw).chars() {
+        if c < 0x80 {
+            append_identity(mut out, mut tail, c)
+        } else if identity_decomposition(c) is .Some((first, second, third)) {
+            append_identity(mut out, mut tail, first)
+            if second != 0 { append_identity(mut out, mut tail, second) }
+            if third != 0 { append_identity(mut out, mut tail, third) }
+        } else if !identity_mark(c) {
+            append_identity(mut out, mut tail, c)
+        }
+    }
+    if tail is .Some(previous) { std.text.push_char(mut out, std.text.Char(previous)) }
+    out.trim()
+}
+
+priv fn identity_decomposition(c: u32) -> Option<(u32, u32, u32)> {
+    let low = 0u64
+    let high = IDENTITY_DECOMPOSITIONS.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let (source, first, second, third) = IDENTITY_DECOMPOSITIONS[mid]
+        if c < source { high = mid }
+        else if c > source { low = mid + 1 }
+        else { return .Some((first, second, third)) }
+    }
+    .None
+}
+
+priv fn identity_mark(c: u32) -> bool {
+    let low = 0u64
+    let high = IDENTITY_MARK_RANGES.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        let (start, end) = IDENTITY_MARK_RANGES[mid]
+        if c < start { high = mid }
+        else if c > end { low = mid + 1 }
+        else { return true }
+    }
+    false
+}
+
+priv fn append_identity(mut out: str, mut tail: Option<u32>, c: u32) {
+    if tail is .Some(previous) {
+        if compose_identity(previous, c) is .Some(composite) {
+            tail = .Some(composite)
+            return
+        }
+        std.text.push_char(mut out, std.text.Char(previous))
+    }
+    tail = .Some(c)
+}
+
+priv fn compose_identity(first: u32, second: u32) -> Option<u32> {
+    // UAX #15 composes modern Hangul Jamo algorithmically. A precomposed LV
+    // syllable can take a trailing Jamo directly, so it need not be decomposed.
+    let syllable_start = 0xAC00u32
+    let trailing_count = 28u32
+    let vowel_count = 21u32
+    if first >= 0x1100 && first < 0x1113 && second >= 0x1161 && second < 0x1176 {
+        return .Some(syllable_start + ((first - 0x1100) * vowel_count + (second - 0x1161)) * trailing_count)
+    }
+    if first >= syllable_start && first <= 0xD7A3 && (first - syllable_start) % trailing_count == 0
+        && second > 0x11A7 && second < 0x11C3 {
+        return .Some(first + second - 0x11A7)
+    }
+    for (left, right, composite) in IDENTITY_COMPOSITIONS {
+        if first == left && second == right { return .Some(composite) }
+    }
+    .None
+}

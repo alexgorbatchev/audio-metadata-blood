@@ -52,7 +52,7 @@ Construct a `Resolver` with an application `user_agent`, optional `acoustid_clie
 - `shazam`, `acoustid`, `itunes`, and `musicbrainz` can be called directly. `artwork` returns bounded image bytes. Pass `true` as the optional refresh argument to fetch fresh artwork and replace the cached bytes on success. Configure loopback endpoints to exercise the same code without contacting live providers.
 - `Cache.get_json`, `Cache.put_json`, and `file_key` support caller-managed JSON entries and content identity. Resolver entries expire after seven days. Shazam, AcoustID, and artwork entries expire after thirty days. Missing, expired, or unreadable entries are cache misses.
 
-Identity matching lowercases Unicode and filters common combining marks. Applications that require canonical Unicode decomposition should normalize their input first.
+Identity comparison keys lowercase and trim text, canonically decompose it, remove Unicode marks, and recompose the remaining characters. This makes precomposed and decomposed spellings compare equally. Punctuation and ligatures remain part of the comparison, and returned titles and artist names retain their original spelling.
 
 ## Cancel active work
 
@@ -71,6 +71,8 @@ let image = resolver.artwork(url, token, true, .Some(cancel))?
 ## Develop
 
 Install Blood 0.0.25, Clang, FFmpeg, FFprobe, curl, Python 3, and just. Run `just setup` and `just check`. The native tests generate audio and images locally and exercise metadata providers on an ephemeral loopback socket.
+
+The checked-in identity tables use Unicode 18.0.0 and its [data license](UNICODE-LICENSE.txt). To regenerate them, download `UnicodeData.txt` and `DerivedNormalizationProps.txt` from the [Unicode 18.0.0 database](https://www.unicode.org/Public/18.0.0/ucd/) into one directory, then run `uv run --no-project python scripts/generate_identity_unicode.py <ucd-directory> > identity_unicode_data.blood`.
 
 ## License
 

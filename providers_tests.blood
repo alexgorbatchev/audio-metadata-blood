@@ -1,5 +1,36 @@
 namespace audio_metadata
 
+test "identity normalization treats canonical spellings as the same title or artist" {
+    assert normalize("Cafe") == "cafe"
+    assert normalize("Café") == "cafe"
+    assert normalize("Café") == "cafe"
+    assert normalize("  CAFÉ — Déjà-Vu! (RADIO)  ") == "cafe — deja-vu! (radio)"
+    assert normalize("Αθήνα") == "αθηνα"
+    assert normalize("Αθήνα") == "αθηνα"
+    assert normalize("Ёж Й") == "еж и"
+    assert normalize("Ёж Й") == "еж и"
+    assert normalize("가요 / 東京") == "가요 / 東京"
+    assert normalize("가요 / 東京") == "가요 / 東京"
+    assert normalize("한 / 한") == "한 / 한"
+    assert normalize("Łódź + ﬀ ①") == "łodz + ﬀ ①"
+    let outside_basic_marks = "a"
+    std.text.push_char(mut outside_basic_marks, std.text.Char(0x1AB0))
+    assert normalize(outside_basic_marks) == "a"
+    assert artists_related("BÉŁA - Topic", "beła")
+}
+
+test "identity normalization recomposes retained non-Hangul scalars" {
+    let decomposed = ""
+    std.text.push_char(mut decomposed, std.text.Char(0x16D63))
+    std.text.push_char(mut decomposed, std.text.Char(0x1AB0))
+    std.text.push_char(mut decomposed, std.text.Char(0x16D67))
+    std.text.push_char(mut decomposed, std.text.Char(0x16D67))
+    let composed = ""
+    std.text.push_char(mut composed, std.text.Char(0x16D6A))
+    assert normalize(decomposed) == composed
+    assert normalize(composed) == composed
+}
+
 test "loopback provider chain validates identity and caches metadata and artwork" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("audio-metadata-providers")?
@@ -28,6 +59,9 @@ test "loopback provider chain validates identity and caches metadata and artwork
         let itunes = resolver.itunes("Fixture & Tune", "Fixture Artist - Topic", "Fixture Tune", token)?
         assert itunes.artist == "Fixture Artist"
         assert itunes.release_date == "2024-08-09"
+        let accented = resolver.itunes("Cafe", "Beła", "Café", token)?
+        assert accented.title == "Café"
+        assert accented.artist == "Béła"
         let result = resolver.resolve(source, ResolveQuery { text: "Fixture_Tune", artist: "Fixture Artist", title: "Fixture Tune" }, token)?
         assert result.title == "Fixture Tune"
         assert result.provider == "Shazam"

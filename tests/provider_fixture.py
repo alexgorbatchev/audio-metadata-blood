@@ -61,8 +61,11 @@ class Fixture(BaseHTTPRequestHandler):
         if url.path == "/delayed-artwork" and len(sys.argv) == 2:
             self.wait_for_disconnect("artwork")
         elif url.path == "/itunes":
-            assert "term" in parse_qs(url.query)
+            term, = parse_qs(url.query)["term"]
             assert self.headers["User-Agent"] == "Audio Metadata Test"
+            if term == "Cafe":
+                self.reply({"results": [{"trackName": "Café", "artistName": "Béła"}]})
+                return
             self.reply(
                 {
                     "results": [
