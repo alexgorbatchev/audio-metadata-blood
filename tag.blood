@@ -7,8 +7,12 @@ pub struct TagUpdate {
     pub genre: Option<str> = .None
     pub date: Option<str> = .None
     pub comment: Option<str> = .None
-    /// Encoded front cover. It is normalized to a 1400px square JPEG.
+    /// Encoded front cover. Normalized to a 1400px square JPEG by default.
     pub artwork: Option<Vec<u8>> = .None
+    /// Keep the validated JPEG or PNG's original bytes and dimensions.
+    pub prepared_artwork: bool = false
+    /// Remove all embedded pictures while adding a new front cover.
+    pub replace_all_artwork: bool = false
 }
 
 pub fn clean_filename(raw: str) -> str {
@@ -46,16 +50,20 @@ priv fn remove_stage(dir: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-pub fn square_art(tools: Tools, bytes: [u8], token: CancellationToken) -> Vec<u8>
-    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env } fails { Error, std.sys.IoError } {
-    check_cancel(token)?
+priv struct CoverInfo {
+    codec: str
+    width: u32
+    height: u32
+    depth: u32 = 0
+}
+
+priv fn check_cover_size(bytes: [u8]) fails { Error } {
     if bytes.is_empty() || bytes.len() > 20 * 1024 * 1024 {
         fail Error.Invalid { message: "cover must contain 1 byte to 20 MiB" }
     }
-    let dir = stage(std.sys.temp_dir())?
-    defer remove_stage(dir)
-    let image = std.path.join(dir, "image")
-    std.sys.Fs.write(image, bytes.to_vec())?
+}
+
+priv fn cover_info(tools: Tools, image: str) -> CoverInfo needs { std.sys.Process } fails { Error } {
     let probe_bytes = probe(tools, image)?
     let doc = parse(probe_bytes[..])?
     let .Some(streams) = doc.root().get("streams") else { fail Error.Invalid { message: "missing artwork stream" } }
@@ -68,12 +76,47 @@ pub fn square_art(tools: Tools, bytes: [u8], token: CancellationToken) -> Vec<u8
         width * height > 32000000.0 {
         fail Error.Invalid { message: "expected a bounded JPEG, PNG or WebP cover" }
     }
+    CoverInfo { codec: move codec, width: uint(width), height: uint(height) }
+}
+
+pub fn square_art(tools: Tools, bytes: [u8], token: CancellationToken) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env } fails { Error, std.sys.IoError } {
+    check_cancel(token)?
+    check_cover_size(bytes)?
+    let dir = stage(std.sys.temp_dir())?
+    defer remove_stage(dir)
+    let image = std.path.join(dir, "image")
+    std.sys.Fs.write(image, bytes.to_vec())?
+    cover_info(tools, image)?
     let output = run(tools.ffmpeg, ["-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe",
         "-threads", "1", "-i", "file:${image}", "-map", "0:v:0", "-frames:v", "1",
         "-vf", "scale=1400:1400:force_original_aspect_ratio=increase:flags=lanczos,crop=1400:1400,setsar=1",
         "-threads", "1", "-c:v", "mjpeg", "-q:v", "2", "-f", "image2pipe", "pipe:1"], 20 * 1024 * 1024, 30)?
     check_cancel(token)?
     move output
+}
+
+priv fn stage_cover(tools: Tools, image: str, bytes: [u8], prepared: bool, token: CancellationToken) -> CoverInfo
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env } fails { Error, std.sys.IoError } {
+    if !prepared {
+        std.sys.Fs.write(image, square_art(tools, bytes, token)?)?
+        return CoverInfo { codec: "mjpeg", width: 1400, height: 1400, depth: 24 }
+    }
+    check_cancel(token)?
+    check_cover_size(bytes)?
+    let codec = if std.bytes.starts_with(bytes, [255u8, 216, 255]) { "mjpeg" }
+        else if std.bytes.starts_with(bytes, [137u8, 80, 78, 71, 13, 10, 26, 10]) { "png" }
+        else { fail Error.Invalid { message: "prepared artwork must be a JPEG or PNG" } }
+    std.sys.Fs.write(image, bytes.to_vec())?
+    let info = cover_info(tools, image)?
+    if info.codec != codec { fail Error.Invalid { message: "prepared artwork does not match its file signature" } }
+    // Decode a single frame to reject truncated or malformed pictures before publishing.
+    let demuxer = if codec == "png" { "png_pipe" } else { "jpeg_pipe" }
+    run(tools.ffmpeg, ["-nostdin", "-v", "error", "-xerror", "-abort_on", "empty_output",
+        "-protocol_whitelist", "file,pipe", "-threads", "1", "-f", demuxer, "-i", "file:${image}",
+        "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"], 4096, 30)?
+    check_cancel(token)?
+    move info
 }
 
 priv fn extension(path: str) -> str {
@@ -137,18 +180,19 @@ priv fn append_updates(mut args: Vec<str>, update: TagUpdate) {
     tag_arg(mut args, "comment", update.comment)
 }
 
-priv fn picture_block(jpeg: [u8]) -> str {
+priv fn picture_block(bytes: [u8], info: CoverInfo) -> str {
+    let mime = if info.codec == "png" { "image/png" } else { "image/jpeg" }
     let picture = std.bytes.Bytes.new()
     picture.push_u32_be(3)
-    picture.push_u32_be(10)
-    picture.push_str("image/jpeg")
+    picture.push_u32_be(mime.len().to_u32())
+    picture.push_str(mime)
     picture.push_u32_be(0)
-    picture.push_u32_be(1400)
-    picture.push_u32_be(1400)
-    picture.push_u32_be(24)
+    picture.push_u32_be(info.width)
+    picture.push_u32_be(info.height)
+    picture.push_u32_be(info.depth)
     picture.push_u32_be(0)
-    picture.push_u32_be(jpeg.len().to_u32())
-    picture.push_bytes(jpeg)
+    picture.push_u32_be(bytes.len().to_u32())
+    picture.push_bytes(bytes)
     std.enc.base64_str(picture.view_of(), .Standard)
 }
 
@@ -165,28 +209,28 @@ pub fn write(tools: Tools, source: str, target: str, update: TagUpdate, token: C
     let dir = stage(parent(target))?
     defer remove_stage(dir)
     let staged = std.path.join(dir, "audio")
+    let picture_path = std.path.join(dir, "cover")
+    let picture: Option<CoverInfo> = if update.artwork is .Some(artwork) {
+        .Some(stage_cover(tools, picture_path, artwork[..], update.prepared_artwork, token)?)
+    } else { .None }
     if ogg {
         let cover = ""
-        if update.artwork is .Some(artwork) {
-            let jpeg = square_art(tools, artwork[..], token)?
-            cover = picture_block(jpeg[..])
+        if picture is .Some(info) {
+            let bytes = std.sys.Fs.read(picture_path)?
+            cover = picture_block(bytes[..], info)
         }
         write_ogg(source, staged, format == "opus", update, cover, token)?
         publish(staged, source, target, token)?
         return target.clone()
     }
     let args: Vec<str> = ["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-i", "file:${source}"]
-    let replacement = update.artwork.is_some()
-    if update.artwork is .Some(artwork) {
-        let jpeg = square_art(tools, artwork[..], token)?
-        let picture = std.path.join(dir, "cover.jpg")
-        std.sys.Fs.write(picture, jpeg)?
+    let replacement = picture.is_some()
+    if replacement {
         args.push("-protocol_whitelist")
         args.push("file,pipe")
         args.push("-i")
-        args.push("file:${picture}")
+        args.push("file:${picture_path}")
     }
-    // Map streams explicitly, excluding only the old front cover when replacing it.
     let bytes = probe(tools, source)?
     let doc = parse(bytes[..])?
     let .Some(streams) = doc.root().get("streams") else { fail Error.Invalid { message: "missing audio streams" } }
@@ -196,7 +240,7 @@ pub fn write(tools: Tools, source: str, target: str, update: TagUpdate, token: C
     while items.next(streams) is .Some(stream) {
         if text(stream, "codec_type") == "audio" { audio = true }
         let attached = attached_picture(stream)
-        if replacement && attached && front_cover(stream) { continue }
+        if replacement && attached && (update.replace_all_artwork || front_cover(stream)) { continue }
         let index = uint(number(stream, "index"))
         args.push("-map")
         args.push("0:${index}")

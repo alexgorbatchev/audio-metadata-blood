@@ -104,8 +104,11 @@ priv fn rewrite_comment(packet: [u8], opus: bool, update: TagUpdate, cover: str)
         let value = std.text.from_utf8_lossy(comment)
         let sep = try { value.find("=")? } catch { std.NotFound => 0u64 }
         let key = std.text.lower(value[..sep])
+        let replacing_picture = !cover.is_empty() &&
+            ((key == "metadata_block_picture" && (update.replace_all_artwork || existing_front(value[sep + 1..]))) ||
+             (update.replace_all_artwork && (key == "coverart" || key == "coverartmime")))
         let skip = (update.comment.is_some() && key == "description") ||
-            (update.date.is_some() && key == "year") || (!cover.is_empty() && key == "metadata_block_picture" && existing_front(value[sep + 1..]))
+            (update.date.is_some() && key == "year") || replacing_picture
         for change in changes {
             let (name, changed) = change
             if changed.is_some() && key == std.text.lower(name) { skip = true; break }

@@ -37,6 +37,107 @@ priv fn make_cover(tools: Tools) -> Vec<u8> needs { std.sys.Process } fails { Er
         "-frames:v", "1", "-threads", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1"], 1048576, 15)?
 }
 
+priv fn attached_cover_count(tools: Tools, path: str) -> u64 needs { std.sys.Process } fails { Error } {
+    let bytes = probe(tools, path)?
+    let doc = parse(bytes[..])?
+    let .Some(streams) = doc.root().get("streams") else { fail Error.Invalid { message: "missing streams" } }
+    let items = streams.elems()
+    let count = 0u64
+    while items.next(streams) is .Some(stream) {
+        if attached_picture(stream) { count += 1 }
+    }
+    count
+}
+
+test "prepared artwork replaces every picture and preserves encoded bytes and dimensions" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("audio-metadata-prepared")?
+        defer std.r#test.TempDir.close(move temp)?
+        let tools = Tools {}
+        let token = CancellationToken {}
+        let png = make_cover(tools)?
+        let jpeg = run(tools.ffmpeg, ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=red:s=80x48",
+            "-frames:v", "1", "-threads", "1", "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1"], 1048576, 15)?
+        let front = std.path.join(temp.path(), "front.png")
+        let back = std.path.join(temp.path(), "back.jpg")
+        std.sys.Fs.write(front, png)?
+        std.sys.Fs.write(back, jpeg)?
+        let formats: Vec<(str, str)> = [("mp3", "libmp3lame"), ("m4a", "aac"), ("flac", "flac"),
+            ("opus", "libopus"), ("ogg", "libvorbis")]
+        for pair in formats {
+            let (ext, codec) = pair
+            let source = std.path.join(temp.path(), "original.${ext}")
+            let target = std.path.join(temp.path(), "edited.${ext}")
+            let ogg = ext == "ogg" || ext == "opus"
+            if ogg {
+                let empty = std.path.join(temp.path(), "empty.${ext}")
+                run(tools.ffmpeg, ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=417",
+                    "-t", "0.2", "-c:a", codec.clone(), "-metadata", "COVERART=legacy-fixture",
+                    "-metadata", "COVERARTMIME=image/jpeg", "file:${empty}"], 1048576, 15)?
+                let front_block = picture_block(jpeg[..], CoverInfo { codec: "mjpeg", width: 80, height: 48, depth: 24 })
+                let encoded = std.bytes.of_str(front_block)
+                let raw = std.enc.base64_decode_vec(encoded[..], .Standard)?
+                raw[3] = 4
+                let back_block = std.enc.base64_str(raw[..], .Standard)
+                let interim = std.path.join(temp.path(), "interim.${ext}")
+                write_ogg(empty, interim, ext == "opus", TagUpdate {}, back_block, token)?
+                write_ogg(interim, source, ext == "opus", TagUpdate {}, front_block, token)?
+            } else {
+                run(tools.ffmpeg, ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=417",
+                    "-i", "file:${front}", "-i", "file:${back}", "-t", "0.2",
+                    "-map", "0:a", "-map", "1:v", "-map", "2:v", "-c:a", codec.clone(), "-c:v", "copy",
+                    "-disposition:v:0", "attached_pic", "-disposition:v:1", "attached_pic",
+                    "-metadata:s:v:0", "comment=Cover (front)", "-metadata:s:v:1", "comment=Cover (back)",
+                    "file:${source}"], 1048576, 15)?
+            }
+            let before = std.sys.Fs.read(source)?
+            assert attached_cover_count(tools, source)? == 2
+            if ogg {
+                let raw = std.text.from_utf8_lossy(before[..])
+                assert raw.contains("COVERART=legacy-fixture")
+                assert raw.contains("COVERARTMIME=image/jpeg")
+            }
+            if ext != "m4a" {
+                let default_target = std.path.join(temp.path(), "default.${ext}")
+                write(tools, source, default_target, TagUpdate { artwork: .Some(png.clone()) }, token)?
+                assert attached_cover_count(tools, default_target)? == 2
+                if ogg {
+                    let preserved = std.sys.Fs.read(default_target)?
+                    let raw = std.text.from_utf8_lossy(preserved[..])
+                    assert raw.contains("COVERART=legacy-fixture")
+                    assert raw.contains("COVERARTMIME=image/jpeg")
+                }
+            }
+            let update = TagUpdate { artwork: .Some(png.clone()), prepared_artwork: true, replace_all_artwork: true }
+            write(tools, source, target, update, token)?
+            let info = inspect(tools, target, token)?
+            assert attached_cover_count(tools, target)? == 1
+            assert info.artwork_width == 1200
+            assert info.artwork_height == 600
+            let decoded = run(tools.ffmpeg, ["-nostdin", "-v", "error", "-i", "file:${target}",
+                "-map", "0:v:0", "-c", "copy", "-f", "data", "pipe:1"], 1048576, 15)?
+            assert decoded == png
+            assert packet_data(tools, target, ogg)? == packet_data(tools, source, ogg)?
+            assert std.sys.Fs.read(source)? == before
+            if ogg {
+                let edited = std.sys.Fs.read(target)?
+                let raw = std.text.from_utf8_lossy(edited[..])
+                assert !raw.contains("COVERART=")
+                assert !raw.contains("COVERARTMIME=")
+            }
+            let prepared_jpeg = TagUpdate { artwork: .Some(jpeg.clone()), prepared_artwork: true, replace_all_artwork: true }
+            write(tools, target, target, prepared_jpeg, token)?
+            let result = inspect(tools, target, token)?
+            assert attached_cover_count(tools, target)? == 1
+            assert result.artwork_width == 80
+            assert result.artwork_height == 48
+            let jpeg_packet = run(tools.ffmpeg, ["-nostdin", "-v", "error", "-i", "file:${target}",
+                "-map", "0:v:0", "-c", "copy", "-f", "data", "pipe:1"], 1048576, 15)?
+            assert jpeg_packet == jpeg
+        }
+    }
+}
+
 test "tag edits preserve encoded audio and the untouched source in five containers" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("audio-metadata-test")?
@@ -75,7 +176,7 @@ test "tag edits preserve encoded audio and the untouched source in five containe
             assert json.tags.contains("album")
             assert packet_data(tools, target, ogg)? == original_packets
             if ogg { assert after.duration_seconds == prior.duration_seconds }
-            assert write(tools, target, target, TagUpdate { genre: .Some("Synthetic") }, token)? == target
+            assert write(tools, target, target, TagUpdate { genre: .Some("Synthetic"), replace_all_artwork: true }, token)? == target
             let with_cover = inspect(tools, target, token)?
             assert with_cover.genre == "Synthetic"
             assert with_cover.is_square_artwork
@@ -100,6 +201,14 @@ test "failed and cancelled writes preserve bytes and leave no staged entries" {
         let before = std.sys.Fs.read(source)?
         let invalid = TagUpdate { artwork: .Some([12u8, 34u8]) }
         assert try { write(tools, source, source, invalid, token)?; false } catch { Error.Tool { .. } => true, error => fail error }
+        assert std.sys.Fs.read(source)? == before
+        let corrupted = make_cover(tools)?
+        let prepared = TagUpdate { artwork: .Some(corrupted[..60].to_vec()), prepared_artwork: true, replace_all_artwork: true }
+        assert try { write(tools, source, source, prepared, token)?; false } catch {
+            Error.Invalid { .. } => true,
+            Error.Tool { .. } => true,
+            error => fail error,
+        }
         assert std.sys.Fs.read(source)? == before
         assert try { write(tools, source, source, TagUpdate {}, CancellationToken { cancelled: true })?; false } catch {
             Error.Cancelled => true,
