@@ -31,6 +31,12 @@ test "identity normalization recomposes retained non-Hangul scalars" {
     assert normalize(composed) == composed
 }
 
+test "Unicode lowercase preserves spelling while applying contextual and full mappings" {
+    assert lowercase("  CAFÉ ΦΏΣ İ  ") == "  café φώς i̇  "
+    assert lowercase("İΣ Σİ AΣİ") == "i̇ς σi̇ aσi̇"
+    assert lowercase("İ") == "i̇"
+}
+
 test "identity normalization uses surrounding cased letters for Greek sigma" {
     assert normalize("ΦΩΣ") == "φως"
     assert normalize("ΦΏΣ") == "φως"

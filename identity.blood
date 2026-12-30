@@ -7,7 +7,7 @@ pub fn normalize(raw: str) -> str {
 
     let out = ""
     let tail: Option<u32> = .None
-    for c in lower_identity(raw).chars() {
+    for c in lowercase(raw).chars() {
         if c < 0x80 {
             append_identity(mut out, mut tail, c)
         } else if identity_decomposition(c) is .Some((first, second, third)) {
@@ -22,8 +22,9 @@ pub fn normalize(raw: str) -> str {
     out.trim()
 }
 
-priv fn lower_identity(raw: str) -> str {
-    if !raw.contains("Σ") { return std.text.lower(raw) }
+/// Unicode lowercase with expansions and word-final Greek sigma.
+pub fn lowercase(raw: str) -> str {
+    if !raw.contains("Σ") { return lowercase_scalars(raw) }
 
     let scalars = Vec<std.text.Char>.new()
     for c in raw.chars() { scalars.push(c) }
@@ -42,7 +43,13 @@ priv fn lower_identity(raw: str) -> str {
         }
         i += 1
     }
-    std.text.lower(out)
+    lowercase_scalars(out)
+}
+
+priv fn lowercase_scalars(raw: str) -> str {
+    // Unicode's default full lowercase mapping expands U+0130 to i plus U+0307.
+    if raw.contains("İ") { return std.text.lower(raw.replace("İ", "i̇")) }
+    std.text.lower(raw)
 }
 
 priv fn cased_after(scalars: [std.text.Char], start: u64) -> bool {

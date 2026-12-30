@@ -53,6 +53,8 @@ Construct a `Resolver` with an application `user_agent`, optional `acoustid_clie
 
 Identity comparison keys lowercase and trim text, canonically decompose it, remove Unicode marks, and recompose the remaining characters. This makes precomposed and decomposed spellings compare equally. Greek sigma uses the Unicode word-final lowercase form where appropriate. Punctuation and ligatures remain part of the comparison, and returned titles and artist names retain their original spelling.
 
+Use `lowercase` when forming a query that should preserve accents, punctuation, and whitespace while applying Unicode lowercase mappings.
+
 ## Cancel active work
 
 `CancellationToken { cancelled: true }` cancels at entry. For cancellation during a synchronous call, pass a caller-owned `std.tasks.CancelSource` as the final optional argument. The caller can cancel it from another task or thread and closes it after all users finish. A CLI can forward signals from its own signal watcher.
