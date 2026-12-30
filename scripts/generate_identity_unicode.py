@@ -8,6 +8,7 @@ from pathlib import Path
 INPUTS = {
     "UnicodeData.txt": "0736451de439ae7baf1425136617da495e09ee5afbe6e394374db7009ea08950",
     "DerivedNormalizationProps.txt": "98ac7f67d985fe781e317f6182e885e94cabb0c314769e6dd73e48b226931ccd",
+    "DerivedCoreProperties.txt": "09c928886a178fcafd93c29e4bd59073a058e5a100b716d425cb563ab50f68c9",
 }
 
 
@@ -83,6 +84,15 @@ def identity_tables(directory):
     return mappings, list(contiguous_ranges(marks)), compositions
 
 
+def casing_ranges(directory):
+    properties = {"Cased": set(), "Case_Ignorable": set()}
+    for line in read_ucd(directory, "DerivedCoreProperties.txt"):
+        fields = line.partition("#")[0].split(";")
+        if len(fields) == 2 and fields[1].strip() in properties:
+            properties[fields[1].strip()].update(codepoints(fields[0].strip()))
+    return {name: list(contiguous_ranges(points)) for name, points in properties.items()}
+
+
 def emit_table(name, rows):
     types = ", ".join("u32" for _ in rows[0])
     print(f"priv const {name}: [({types}); {len(rows)}] = [")
@@ -111,6 +121,9 @@ def main():
     emit_table("IDENTITY_MARK_RANGES", marks)
     print()
     emit_table("IDENTITY_COMPOSITIONS", compositions)
+    for name, ranges in casing_ranges(args.ucd_directory).items():
+        print()
+        emit_table(f"IDENTITY_{name.upper()}_RANGES", ranges)
 
 
 if __name__ == "__main__":

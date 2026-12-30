@@ -31,6 +31,18 @@ test "identity normalization recomposes retained non-Hangul scalars" {
     assert normalize(composed) == composed
 }
 
+test "identity normalization uses surrounding cased letters for Greek sigma" {
+    assert normalize("ΦΩΣ") == "φως"
+    assert normalize("ΦΏΣ") == "φως"
+    assert normalize("ΦΩΣΑ") == "φωσα"
+    assert normalize("Σ ΣΑ AΣ ΣΣ") == "σ σα aς σς"
+    assert normalize("Ο'Σ'Α Ο'Σ'") == "ο'σ'α ο'ς'"
+    assert normalize("Ο-Σ-Α ΟΣ-Α") == "ο-σ-α ος-α"
+    let ypogegrammeni = ""
+    std.text.push_char(mut ypogegrammeni, std.text.Char(0x0345))
+    assert normalize("${ypogegrammeni}Σ Ο${ypogegrammeni}Σ ΟΣ${ypogegrammeni}Α") == "σ ος οσα"
+}
+
 test "loopback provider chain validates identity and caches metadata and artwork" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("audio-metadata-providers")?

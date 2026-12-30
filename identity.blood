@@ -7,19 +7,55 @@ pub fn normalize(raw: str) -> str {
 
     let out = ""
     let tail: Option<u32> = .None
-    for c in std.text.lower(raw).chars() {
+    for c in lower_identity(raw).chars() {
         if c < 0x80 {
             append_identity(mut out, mut tail, c)
         } else if identity_decomposition(c) is .Some((first, second, third)) {
             append_identity(mut out, mut tail, first)
             if second != 0 { append_identity(mut out, mut tail, second) }
             if third != 0 { append_identity(mut out, mut tail, third) }
-        } else if !identity_mark(c) {
+        } else if !identity_in_ranges(c, IDENTITY_MARK_RANGES[..]) {
             append_identity(mut out, mut tail, c)
         }
     }
     if tail is .Some(previous) { std.text.push_char(mut out, std.text.Char(previous)) }
     out.trim()
+}
+
+priv fn lower_identity(raw: str) -> str {
+    if !raw.contains("Σ") { return std.text.lower(raw) }
+
+    let scalars = Vec<std.text.Char>.new()
+    for c in raw.chars() { scalars.push(c) }
+    let out = ""
+    let preceded_by_cased = false
+    let i = 0u64
+    for c in scalars {
+        let value = if c == 0x03A3 && preceded_by_cased && !cased_after(scalars[..], i + 1) {
+            std.text.Char(0x03C2)
+        } else {
+            c
+        }
+        std.text.push_char(mut out, value)
+        if !identity_in_ranges(c, IDENTITY_CASE_IGNORABLE_RANGES[..]) {
+            preceded_by_cased = identity_in_ranges(c, IDENTITY_CASED_RANGES[..])
+        }
+        i += 1
+    }
+    std.text.lower(out)
+}
+
+priv fn cased_after(scalars: [std.text.Char], start: u64) -> bool {
+    let i = start
+    while i < scalars.len() {
+        let c = scalars[i]
+        // Unicode tests case-ignorability before casedness for overlapping properties.
+        if !identity_in_ranges(c, IDENTITY_CASE_IGNORABLE_RANGES[..]) {
+            return identity_in_ranges(c, IDENTITY_CASED_RANGES[..])
+        }
+        i += 1
+    }
+    false
 }
 
 priv fn identity_decomposition(c: u32) -> Option<(u32, u32, u32)> {
@@ -35,12 +71,12 @@ priv fn identity_decomposition(c: u32) -> Option<(u32, u32, u32)> {
     .None
 }
 
-priv fn identity_mark(c: u32) -> bool {
+priv fn identity_in_ranges(c: u32, ranges: [(u32, u32)]) -> bool {
     let low = 0u64
-    let high = IDENTITY_MARK_RANGES.len()
+    let high = ranges.len()
     while low < high {
         let mid = low + (high - low) / 2
-        let (start, end) = IDENTITY_MARK_RANGES[mid]
+        let (start, end) = ranges[mid]
         if c < start { high = mid }
         else if c > end { low = mid + 1 }
         else { return true }
