@@ -15,7 +15,7 @@ deps: [
     }
 ]
 grants: [
-    Grant { via: ["audio_metadata", "cli_deps"], source: .Git { url: "https://github.com/alexgorbatchev/cli-deps-blood.git" }, caps: [.Fs, .Env, .Process] },
+    Grant { via: ["audio_metadata", "cli_deps"], source: .Git { url: "https://github.com/alexgorbatchev/cli-deps-blood.git" }, caps: [.Fs, .Env, .Process], allow_ffi: true },
     Grant { via: ["audio_metadata", "shazam"], source: .Git { url: "https://github.com/alexgorbatchev/shazam-blood.git" }, caps: [.Process, .Fs, .Env, .Clock, .Random] },
 ]
 ```
