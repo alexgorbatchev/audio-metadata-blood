@@ -187,7 +187,10 @@ pub fn write(tools: Tools, source: str, target: str, update: TagUpdate, token: C
         let mime = if info.codec == "png" { "image/png" } else { "image/jpeg" }
         cover = .Some(Picture { mime, data: std.sys.Fs.read(picture_path)? })
     }
-    write_native(source, staged, extension(source), update, cover, token, cancel)?
+    write_native(source, staged, extension(source), update, cover, token, cancel) catch {
+        Error.Invalid { message } => fail parse_failure(message, extension(source)),
+        _ => ?,
+    }
     publish(staged, source, target, token, cancel)?
     target.clone()
 }

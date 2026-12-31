@@ -110,6 +110,26 @@ priv fn has_frame(edit: Edit) -> bool needs { std.sys.Fs } fails { Error, std.sy
     false
 }
 
+/// Name the format a damaged file claims to be, as the Rust CLI's parser does.
+priv fn parse_failure(message: str, extension: str) -> Error {
+    let damaged = message == "unsupported audio container"
+        || message == "writing tags: invalid or truncated audio file"
+    let kind = match std.text.lower(extension) {
+        "aac" => "Aac",
+        "aif" | "aiff" => "Aiff",
+        "flac" => "Flac",
+        "mp3" => "Mpeg",
+        "m4a" | "mp4" => "Mp4",
+        "opus" => "Opus",
+        "spx" => "Speex",
+        "ogg" => "Vorbis",
+        "wav" => "Wav",
+        _ => "",
+    }
+    if !damaged || kind.is_empty() { return Error.Invalid { message: message.clone() } }
+    Error.Invalid { message: "writing tags: failed to parse $kind file" }
+}
+
 /// Write an edited copy of `source` to `staged`.
 priv fn write_native(source: str, staged: str, extension: str, update: TagUpdate, cover: Option<Picture>,
     token: CancellationToken, cancel: Option<view std.tasks.CancelSource>)

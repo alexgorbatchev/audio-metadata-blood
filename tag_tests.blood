@@ -313,7 +313,7 @@ test "native edits cover every container and keep the audio and other fields" {
         let junk = std.path.join(temp.path(), "junk.flac")
         std.sys.write_text(junk, "not audio at all")?
         assert try { write(tools, junk, junk, TagUpdate {}, CancellationToken {})?; false } catch {
-            Error.Invalid { .. } => true,
+            Error.Invalid { message } => message == "writing tags: failed to parse Flac file",
             error => fail error,
         }
     }
