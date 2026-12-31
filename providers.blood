@@ -433,8 +433,9 @@ pub fn Resolver.identify(r: Resolver, path: str, token: CancellationToken,
             Error.Provider { .. } => { result.incomplete = true; .None },
             error => fail error,
         }
-        if acoustic is .Some(found) { cache_put(r.cache, "shazam", key, found.json(), 30) }
     }
+    // As the Rust crate does, a cached answer is stored again for another term.
+    if acoustic is .Some(found) { cache_put(r.cache, "shazam", key, found.json(), 30) }
     if acoustic is .Some(found) && accept(found) {
         result.metadata = .Some(found.clone())
         return move result
@@ -461,8 +462,7 @@ pub fn Resolver.resolve(mut r: Resolver, path: str, query: ResolveQuery, token: 
     needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error, std.sys.IoError } {
     check_cancel(token, cancel)?
     let hash = if r.cache.root.is_empty() { "" } else { file_key(path)? }
-    let key_parts: Vec<str> = [hash.clone(), query.text.clone(), query.artist.clone(), query.title.clone()]
-    let key = std.json.encode(key_parts)
+    let key = "${hash}:${query.text}:${query.artist}:${query.title}"
     if cached_metadata(r.cache, "metadata", key) is .Some(known) { return move known }
     let identity = r.identify(path, token, |found| artists_related(found.artist, query.artist), cancel)?
     let result = Metadata { title: query.title.clone(), artist: query.artist.clone(), provider: "Raw fallback", fetched_at: now() }

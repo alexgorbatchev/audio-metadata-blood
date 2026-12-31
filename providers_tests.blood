@@ -93,8 +93,8 @@ test "loopback provider chain validates identity and caches metadata and artwork
         let bytes = resolver.artwork(result.cover_url, token)?
         assert bytes.len() > 8
         let offline = Resolver { user_agent: "", cache: Cache { root: cache_dir.clone() } }
-        assert cached_metadata(offline.cache, "metadata", std.json.encode(
-            [file_key(source)?, "Fixture_Tune", "Fixture Artist", "Fixture Tune"].to_vec())) is .Some(_)
+        let hash = file_key(source)?
+        assert cached_metadata(offline.cache, "metadata", "${hash}:Fixture_Tune:Fixture Artist:Fixture Tune") is .Some(_)
         assert offline.artwork(result.cover_url, token)? == bytes
         let stale = [111u8]
         assert cache_put_bytes(resolver.cache, "artwork", result.cover_url, stale, 30)
@@ -119,14 +119,14 @@ test "cache namespaces and content identities survive a fresh caller" {
         let cache = Cache { root: root.clone() }
         std.sys.write_text(source, "synthetic first")?
         let initial = file_key(source)?
-        assert cache.put_json("../provider", initial, "{\"answer\":true}", 7)?
+        assert cache.put_json("consumer.v2", initial, "{\"answer\":true}", 7)?
         let fresh = Cache { root: root.clone() }
-        assert fresh.get_json("../provider", initial) is .Some("{\"answer\":true}")
+        assert fresh.get_json("consumer.v2", initial) is .Some("{\"answer\":true}")
         assert fresh.get_json("provider", initial).is_none()
         std.sys.write_text(source, "synthetic next!")?
         assert file_key(source)? != initial
-        assert fresh.get_json("../provider", file_key(source)?).is_none()
-        assert Cache {}.get_json("../provider", initial).is_none()
+        assert fresh.get_json("consumer.v2", file_key(source)?).is_none()
+        assert Cache {}.get_json("consumer.v2", initial).is_none()
     }
 }
 
@@ -136,4 +136,33 @@ test "a failed request is worded with its status or its address" {
     assert request_failure("curl: (22) The requested URL returned error: 503", "http://a/b") ==
         "HTTP status server error (503 Service Unavailable) for url (http://a/b)"
     assert request_failure("curl: (7) Failed to connect", "http://a/b") == "error sending request for url (http://a/b)"
+}
+
+test "cache entries are read and written where and how the Rust crate keeps them" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("audio-metadata-layout")?
+        defer std.r#test.TempDir.close(move temp)?
+        let root = std.path.join(temp.path(), "cache")
+        let cache = Cache { root: root.clone() }
+        let digest = std.crypto.sha256(std.bytes.of_str("synthetic key").view_of())
+        let leaf = std.enc.hex_str(digest[..])
+        let space = std.path.join(root, "url_meta")
+        std.sys.Fs.make_dir_all(space)?
+        // An entry larger than 8 MiB, written by the Rust crate.
+        let large = std.text.repeat("a", 9 * 1024 * 1024)
+        std.sys.write_text(std.path.join(space, "${leaf}.json"), "{\"expires\":99999999999,\"data\":\"${large}\"}")?
+        assert cache.get_json("url_meta", "synthetic key") is .Some(found) && found.len() == large.len() + 2
+        assert cache.put_json("url_meta", "synthetic key", "[\"${large}\"]", 1)?
+        let written = std.sys.Fs.read_text(std.path.join(space, "${leaf}.json"))?
+        assert written.starts_with("{\"expires\":") && written.ends_with(",\"data\":[\"${large}\"]}")
+        std.sys.write_text(std.path.join(space, "${leaf}.json"), "{\"expires\":1,\"data\":true}")?
+        assert cache.get_json("url_meta", "synthetic key").is_none()
+        assert cache_put_bytes(cache, "artwork", "synthetic key", [7u8, 8], 1)
+        let binary = std.sys.Fs.read(std.path.join(std.path.join(root, "artwork"), "${leaf}.bin"))?
+        assert binary.len() == 10 && binary[8] == 7u8 && binary[9] == 8u8
+        let expires = 0u64
+        for i in 0u64..8 { expires |= binary[i].to_u64() << (i * 8).to_u32() }
+        assert expires > 1700000000 && expires < 99999999999
+        assert cache_get(cache, "artwork", "synthetic key", 2) is .Some(_)
+    }
 }

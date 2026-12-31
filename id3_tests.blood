@@ -1,0 +1,94 @@
+namespace audio_metadata
+
+/// A frame with its ID3v2 header; sizes are synchsafe in version 4.
+priv fn raw_frame(version: u8, id: str, status: u8, format: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(id)
+    let size = body.len()
+    if version == 4u8 {
+        for shift in [21u32, 14, 7, 0] { out.push_byte(((size >> shift) & 0x7Fu64).to_u8()) }
+    } else {
+        out.push_u32_be(size.to_u32())
+    }
+    out.push_byte(status)
+    out.push_byte(format)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn raw_tag(version: u8, frames: Vec<Vec<u8>>) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    for frame in frames { body.push_bytes(frame[..]) }
+    let size = body.len()
+    let out = std.bytes.Bytes.new()
+    out.push_str("ID3")
+    out.push_byte(version)
+    out.push_byte(0)
+    out.push_byte(0)
+    for shift in [21u32, 14, 7, 0] { out.push_byte(((size >> shift) & 0x7Fu64).to_u8()) }
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn joined(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for part in parts { for byte in part { out.push(byte) } }
+    move out
+}
+
+priv fn rewritten(version: u8, frames: Vec<Vec<u8>>, update: TagUpdate) -> Vec<u8> fails { Error } {
+    let tag = raw_tag(version, frames)
+    render_id3(edit_id3(parse_id3(tag[..])?, update, .None))?
+}
+
+priv fn holds(tag: [u8], frame: [u8]) -> bool {
+    for at in 0u64..tag.len() {
+        if at + frame.len() <= tag.len() && tag[at..at + frame.len()].to_vec() == frame.to_vec() { return true }
+    }
+    false
+}
+
+test "compressed, encrypted and grouped frames keep their bytes and header flags" {
+    let text = [0u8, 97, 98, 99]
+    let packed = std.compress.deflate.deflate_zlib(text[..])
+    let secret = [0x91u8, 1, 2, 3, 255, 0, 4]
+    let kept: Vec<Vec<u8>> = [
+        raw_frame(3, "TCOM", 0xE0, 0x80, joined([[0u8, 0, 0, 4].to_vec(), packed.clone()])[..]),
+        raw_frame(3, "PRIV", 0x80, 0x40, secret[..]),
+        raw_frame(3, "TENC", 0, 0xE0, joined([[0u8, 0, 1, 44, 0x92, 5].to_vec(), [9u8, 8].to_vec()])[..]),
+        raw_frame(3, "TCOP", 0, 0x20, [5u8, 0, 97].to_vec()[..]),
+    ]
+    let frames = kept.clone()
+    frames.push(raw_frame(3, "TIT2", 0, 0, [0u8, 111].to_vec()[..]))
+    let tag = rewritten(3, frames, TagUpdate { title: .Some("new"), comment: .Some(""), date: .Some("") })?
+    for frame in kept { assert holds(tag[..], frame[..]) }
+}
+
+test "version 4 frame flags move to their version 3 positions without touching content" {
+    let text = [0u8, 97, 98, 99]
+    let packed = std.compress.deflate.deflate_zlib(text[..])
+    let secret = [1u8, 2, 3, 4, 5]
+    let frames: Vec<Vec<u8>> = [
+        // group, method and length precede the data in version 4.
+        raw_frame(4, "PRIV", 0x70, 0x45, joined([[5u8, 0x91, 0, 0, 2, 44].to_vec(), secret.to_vec()])[..]),
+        raw_frame(4, "TCOM", 0, 0x09, joined([[0u8, 0, 0, 4].to_vec(), packed.clone()])[..]),
+    ]
+    let tag = rewritten(4, frames, TagUpdate { title: .Some("new") })?
+    let private = raw_frame(3, "PRIV", 0xE0, 0x60, joined([[0x91u8, 5].to_vec(), secret.to_vec()])[..])
+    let composer = raw_frame(3, "TCOM", 0, 0x80, joined([[0u8, 0, 0, 4].to_vec(), packed.clone()])[..])
+    assert holds(tag[..], private[..])
+    assert holds(tag[..], composer[..])
+}
+
+test "compressed frames are read to decide what an edit supersedes and what needs recoding" {
+    let comment = [0u8, 101, 110, 103, 0, 111, 108, 100]
+    let size = [0u8, 0, 0, 8]
+    let old = raw_frame(3, "COMM", 0, 0x80, joined([size.to_vec(), std.compress.deflate.deflate_zlib(comment[..])])[..])
+    let tag = rewritten(3, [old.clone()], TagUpdate { comment: .Some("") })?
+    assert tag.is_empty()
+    // UTF-8 does not exist in ID3v2.3, so the text is stored recoded and unpacked.
+    let utf8 = [3u8, 97]
+    let packed = raw_frame(4, "TCOM", 0, 0x09, joined([[0u8, 0, 0, 2].to_vec(), std.compress.deflate.deflate_zlib(utf8[..])])[..])
+    let recoded = rewritten(4, [move packed], TagUpdate {})?
+    assert holds(recoded[..], raw_frame(3, "TCOM", 0, 0, [1u8, 255, 254, 97, 0].to_vec()[..])[..])
+}

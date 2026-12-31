@@ -5,6 +5,34 @@ namespace audio_metadata
 priv struct Frame {
     id: str
     data: Vec<u8>
+    /// The ID3v2.3 status and format bytes of the frame header.
+    status: u8 = 0
+    format: u8 = 0
+    /// The fields those format bits put between the header and the data: the
+    /// decompressed size, the encryption method and the group identifier.
+    extra: Vec<u8> = []
+}
+
+priv const COMPRESSED: u8 = 0x80
+priv const ENCRYPTED: u8 = 0x40
+priv const GROUPED: u8 = 0x20
+
+priv fn inflated(data: [u8]) -> Vec<u8> fails { Error } {
+    try { std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options {})? } catch { _ => fail corrupt() }
+}
+
+/// A frame's readable content. An encrypted or damaged frame has none.
+priv fn content(frame: Frame) -> Vec<u8> {
+    if (frame.format & ENCRYPTED) != 0u8 { return [] }
+    if (frame.format & COMPRESSED) == 0u8 { return frame.data.clone() }
+    try { inflated(frame.data[..])? } catch { Error.Cancelled | Error.Invalid { .. } | Error.Collision { .. } | Error.Tool { .. } | Error.Provider { .. } | Error.NoMatch => [] }
+}
+
+/// Whether an ID3v2.4 frame cannot be stored in an ID3v2.3 tag as it is.
+priv fn needs_recoding(id: str, data: [u8]) -> bool {
+    if id == "TDRC" || id == "TDOR" || id == "TIPL" || id == "TMCL" { return true }
+    let textual = id.starts_with("T") || id == "WXXX" || id == "COMM" || id == "USLT" || id == "APIC"
+    textual && !data.is_empty() && data[0] >= 2u8 && data[0] <= 3u8
 }
 
 priv fn syncsafe(bytes: [u8], at: u64) -> u64 {
@@ -266,21 +294,78 @@ priv fn parse_id3(tag: [u8]) -> Vec<Frame> fails { Error } {
         } else if version == 4 && ((body[at + 4] | body[at + 5] | body[at + 6] | body[at + 7]) & 0x80u8) == 0u8 {
             syncsafe(body[..], at + 4)
         } else { be32(body[..], at + 4).to_u64() }
+        let flag_status = if version == 2 { 0u8 } else if version == 3 { body[at + 8] & 0xE0u8 }
+            else { (body[at + 8] << 1) & 0xE0u8 }
         let format = if version == 2 { 0u8 } else { body[at + 9] }
         at += header
         if size > body.len() - at { break }
         let data = body[at..at + size].to_vec()
         at += size
-        // Compressed and encrypted frames cannot be carried into the written tag.
-        if (version == 3 && (format & 0xC0u8) != 0u8) || (version == 4 && (format & 0x0Cu8) != 0u8) { continue }
-        if version == 3 && (format & 0x20u8) != 0u8 && !data.is_empty() { data = data[1..].to_vec() }
+        let encoded = 0u8
+        let extra: Vec<u8> = []
+        let recoded = false
+        if version == 3 {
+            encoded = format & 0xE0u8
+            let width = (if (encoded & COMPRESSED) != 0u8 { 4u64 } else { 0u64 })
+                + (if (encoded & ENCRYPTED) != 0u8 { 1u64 } else { 0u64 })
+                + (if (encoded & GROUPED) != 0u8 { 1u64 } else { 0u64 })
+            if width > data.len() { fail corrupt() }
+            if width > 0 {
+                extra = data[..width].to_vec()
+                data = data[width..].to_vec()
+            }
+        }
         if version == 4 {
-            if (format & 0x40u8) != 0u8 && !data.is_empty() { data = data[1..].to_vec() }
-            if (format & 0x01u8) != 0u8 && data.len() >= 4 { data = data[4..].to_vec() }
+            let cursor = 0u64
+            let group: Option<u8> = .None
+            let method: Option<u8> = .None
+            let declared: Option<u64> = .None
+            if (format & 0x40u8) != 0u8 {
+                if cursor >= data.len() { fail corrupt() }
+                group = .Some(data[cursor])
+                cursor += 1
+            }
+            if (format & 0x04u8) != 0u8 {
+                if cursor >= data.len() { fail corrupt() }
+                method = .Some(data[cursor])
+                cursor += 1
+            }
+            if (format & 0x01u8) != 0u8 {
+                if data.len() - cursor < 4 { fail corrupt() }
+                declared = .Some(syncsafe(data[..], cursor))
+                cursor += 4
+            }
+            data = data[cursor..].to_vec()
             if (format & 0x02u8) != 0u8 || (flags & 0x80u8) != 0u8 { data = resynchronized(data[..]) }
+            let compressed = (format & 0x08u8) != 0u8
+            if compressed && method.is_none() && needs_recoding(name, inflated(data[..])?[..]) {
+                data = inflated(data[..])?
+                recoded = true
+            }
+            if compressed && !recoded {
+                encoded |= COMPRESSED
+                let size = if declared is .Some(known) { known }
+                    else if method.is_none() { inflated(data[..])?.len() }
+                    else { fail corrupt() }
+                for shift in [24u32, 16, 8, 0] { extra.push(((size >> shift) & 0xFFu64).to_u8()) }
+            }
+            if method is .Some(symbol) {
+                encoded |= ENCRYPTED
+                extra.push(symbol)
+            }
+            if group is .Some(identifier) {
+                encoded |= GROUPED
+                extra.push(identifier)
+            }
         }
         let id = if version == 2 { v22_id(name) } else { move name }
         if id.is_empty() || data.is_empty() { continue }
+        // Compressed and encrypted content is carried as the bytes it is.
+        if (encoded & (COMPRESSED | ENCRYPTED)) != 0u8 {
+            frames.push(Frame { id: move id, data: move data, status: flag_status, format: encoded, extra: move extra })
+            continue
+        }
+        let before = frames.len()
         if version == 2 && id == "APIC" && data.len() > 5 {
             let converted = std.bytes.Bytes.new()
             converted.push_byte(data[0])
@@ -301,6 +386,11 @@ priv fn parse_id3(tag: [u8]) -> Vec<Frame> fails { Error } {
             let data = downgraded(renamed, move data)
             frames.push(Frame { id: move renamed, data: move data })
         }
+        for i in before..frames.len() {
+            frames[i].status = flag_status
+            frames[i].format = encoded
+            frames[i].extra = extra.clone()
+        }
     }
     move frames
 }
@@ -311,8 +401,10 @@ priv fn render_id3(frames: Vec<Frame>) -> Vec<u8> fails { Error } {
     let body = std.bytes.Bytes.new()
     for frame in frames {
         body.push_str(frame.id)
-        body.push_u32_be(frame.data.len().to_u32())
-        body.push_u16_be(0u16)
+        body.push_u32_be((frame.extra.len() + frame.data.len()).to_u32())
+        body.push_byte(frame.status)
+        body.push_byte(frame.format)
+        append_all(mut body, frame.extra[..])
         append_all(mut body, frame.data[..])
     }
     for _ in 0u64..1024 { body.push_byte(0) }
@@ -347,14 +439,19 @@ priv fn replace_frame(move frames: Vec<Frame>, id: str, value: Option<str>) -> V
 
 /// A date, comment or picture frame that an edit of that field supersedes.
 priv fn superseded(frame: Frame, field: str) -> bool {
-    if frame.id == "TXXX" && frame.data.len() > 1 {
-        let (end, _) = terminator(frame.data[..], 1, frame.data[0])
-        return std.text.lower(id3_text(frame.data[0], frame.data[1..end])) == field
+    if field == "year" && (frame.id == "TDRC" || frame.id == "TYER" || frame.id == "TDAT" || frame.id == "TIME") {
+        return true
     }
-    if field == "year" { return frame.id == "TDRC" || frame.id == "TYER" || frame.id == "TDAT" || frame.id == "TIME" }
-    if frame.id != "COMM" || frame.data.len() < 4 { return false }
-    let (end, _) = terminator(frame.data[..], 4, frame.data[0])
-    id3_text(frame.data[0], frame.data[4..end]).is_empty()
+    if frame.id != "TXXX" && (field == "year" || frame.id != "COMM") { return false }
+    let data = content(frame)
+    if frame.id == "TXXX" {
+        if data.len() <= 1 { return false }
+        let (end, _) = terminator(data[..], 1, data[0])
+        return std.text.lower(id3_text(data[0], data[1..end])) == field
+    }
+    if data.len() < 4 { return false }
+    let (end, _) = terminator(data[..], 4, data[0])
+    id3_text(data[0], data[4..end]).is_empty()
 }
 
 priv fn without_superseded(move frames: Vec<Frame>, field: str) -> Vec<Frame> {
