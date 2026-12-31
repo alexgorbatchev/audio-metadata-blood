@@ -21,8 +21,8 @@ Lock {
       name: "cli_deps"
       url: "https://github.com/alexgorbatchev/cli-deps-blood.git"
       version: "0.1.0"
-      commit: "e70ff05ccf31c7764e9010202f965f18d025cbed"
-      hash: "blake3:535340aa95bbbd157cd40b81eccba2cf34d82e98add65213a31f634fb2480d55"
+      commit: "c79c0b1e0d262216bc96f11af049841c2aee8661"
+      hash: "blake3:f45c4f29e45a23f3b852e5126ddd8375d84707634ac2e0ed6ec8f45a013f8cd9"
       deps: ["tar", "zip"]
       caps: [.Env, .Fs, .Process]
       allow_ffi: true
