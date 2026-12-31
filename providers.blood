@@ -45,7 +45,8 @@ priv fn url_args(url: str) -> Vec<str> fails { Error } {
         fail Error.Invalid { message: "expected HTTP(S) URL without embedded credentials" }
     }
     let args: Vec<str> = ["--disable", "--silent", "--show-error", "--globoff", "--fail",
-        "--proto", "=http,https", "--proto-redir", "=https", "--location", "--max-redirs", "4", "--max-time", "15"]
+        "--proto", "=http,https", "--proto-redir", if parsed.scheme == "http" { "=http,https" } else { "=https" },
+        "--location", "--max-redirs", "10", "--max-time", "15"]
     if parsed.host == "127.0.0.1" || parsed.host == "localhost" || parsed.host == "::1" {
         args.push("--noproxy")
         args.push("*")
@@ -53,6 +54,25 @@ priv fn url_args(url: str) -> Vec<str> fails { Error } {
     args.push("--url")
     args.push(url.clone())
     move args
+}
+
+/// Words a failed transfer as the Rust crate's HTTP client does.
+priv fn request_failure(stderr: str, url: str) -> str {
+    let text = stderr.trim()
+    let status = if text.contains("(22)") && text.len() >= 3 { text[text.len() - 3..].clone() } else { "" }
+    let code = try { std.num.parse_u64(status)? } catch { std.Malformed => 0u64, std.Overflow => 0u64 }
+    if code >= 400 && code < 600 {
+        let kind = if code < 500 { "client" } else { "server" }
+        let reason = match code {
+            400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found",
+            405 => "Method Not Allowed", 408 => "Request Timeout", 410 => "Gone", 429 => "Too Many Requests",
+            500 => "Internal Server Error", 502 => "Bad Gateway", 503 => "Service Unavailable",
+            504 => "Gateway Timeout",
+            _ => "<unknown status code>",
+        }
+        return "HTTP status $kind error ($code $reason) for url ($url)"
+    }
+    "error sending request for url ($url)"
 }
 
 priv fn request(resolver: Resolver, endpoint: str, fields: [(str, str)], post: bool, limit: u64,
@@ -79,6 +99,7 @@ priv fn request(resolver: Resolver, endpoint: str, fields: [(str, str)], post: b
     }
     let result = try { run(resolver.tools.curl, args[..], limit, 16, cancel)? } catch {
         Error.Cancelled => fail Error.Cancelled,
+        Error.Tool { message } => fail Error.Provider { message: request_failure(message, endpoint) },
         _ => fail Error.Provider { message: "provider request failed" },
     }
     check_cancel(token, cancel)?

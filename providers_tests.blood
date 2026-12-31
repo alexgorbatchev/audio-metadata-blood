@@ -129,3 +129,11 @@ test "cache namespaces and content identities survive a fresh caller" {
         assert Cache {}.get_json("../provider", initial).is_none()
     }
 }
+
+test "a failed request is worded with its status or its address" {
+    assert request_failure("curl: (22) The requested URL returned error: 404", "http://a/b") ==
+        "HTTP status client error (404 Not Found) for url (http://a/b)"
+    assert request_failure("curl: (22) The requested URL returned error: 503", "http://a/b") ==
+        "HTTP status server error (503 Service Unavailable) for url (http://a/b)"
+    assert request_failure("curl: (7) Failed to connect", "http://a/b") == "error sending request for url (http://a/b)"
+}
