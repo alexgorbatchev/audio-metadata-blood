@@ -261,3 +261,60 @@ test "inspection ignores ordinary video and invalid containers fail safely" {
         assert std.sys.Fs.list(temp.path())?.len() == 2
     }
 }
+
+priv fn edit_and_compare(tools: Tools, source: str, target: str) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Env }
+    fails { Error, std.sys.IoError } {
+    let token = CancellationToken {}
+    let before = std.sys.Fs.read(source)?
+    let update = TagUpdate { title: .Some("Changed — fixture"), artist: .Some("New Artist"), comment: .Some(""),
+        date: .Some("2025-01-02") }
+    write(tools, source, target, update, token)?
+    let after = inspect(tools, target, token)?
+    assert after.title == "Changed — fixture"
+    assert after.artist == "New Artist"
+    assert after.album == "Keep Album"
+    assert after.comment == ""
+    assert after.year is .Some(2025)
+    // Packet hashes read through the file's own offset tables.
+    assert packet_data(tools, target, false)? == packet_data(tools, source, false)?
+    assert std.sys.Fs.read(source)? == before
+    // A second edit reads back what the first one wrote.
+    write(tools, target, target, TagUpdate { genre: .Some("Synthetic"), album: .Some("") }, token)?
+    let again = inspect(tools, target, token)?
+    assert again.genre == "Synthetic"
+    assert again.album == ""
+    assert again.title == "Changed — fixture"
+}
+
+test "native edits cover every container and keep the audio and other fields" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("audio-metadata-native")?
+        defer std.r#test.TempDir.close(move temp)?
+        let tools = Tools {}
+        let formats: Vec<(str, str)> = [("wav", "pcm_s16le"), ("aiff", "pcm_s16be"), ("aac", "aac"),
+            ("spx", "libspeex"), ("mp4", "aac")]
+        for pair in formats {
+            let (ext, codec) = pair
+            let source = std.path.join(temp.path(), "original.${ext}")
+            let target = std.path.join(temp.path(), "edited.${ext}")
+            let args: Vec<str> = ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=417:sample_rate=16000",
+                "-t", "0.5", "-c:a", codec.clone(), "-metadata", "artist=Fixture Artist", "-metadata", "title=Original",
+                "-metadata", "album=Keep Album", "-metadata", "comment=remove me"]
+            if ext == "aiff" || ext == "aac" { args.push("-write_id3v2"); args.push("1") }
+            args.push("file:${source}")
+            run(tools.ffmpeg, args[..], 1048576, 15)?
+            edit_and_compare(tools, source, target)?
+        }
+        // With the index first, growing it moves the audio it points at.
+        let source = std.path.join(temp.path(), "original.m4a")
+        run(tools.ffmpeg, ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=417", "-t", "0.5",
+            "-c:a", "aac", "-metadata", "album=Keep Album", "-movflags", "+faststart", "file:${source}"], 1048576, 15)?
+        edit_and_compare(tools, source, std.path.join(temp.path(), "edited.m4a"))?
+        let junk = std.path.join(temp.path(), "junk.flac")
+        std.sys.write_text(junk, "not audio at all")?
+        assert try { write(tools, junk, junk, TagUpdate {}, CancellationToken {})?; false } catch {
+            Error.Invalid { .. } => true,
+            error => fail error,
+        }
+    }
+}

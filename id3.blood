@@ -117,9 +117,24 @@ priv fn without_nuls(text: str) -> str {
 
 priv fn append_all(mut out: std.bytes.Bytes, bytes: [u8]) { out.push_bytes(bytes) }
 
+/// Drops the terminators that may follow a text value.
+priv fn unterminated(id: str, move data: Vec<u8>) -> Vec<u8> {
+    if data.len() < 2 || !(id.starts_with("T") || id == "COMM" || id == "USLT") || data[0] > 1u8 { return move data }
+    let width = if data[0] == 0u8 { 1u64 } else { 2u64 }
+    let start = if id == "COMM" || id == "USLT" { 4u64 } else { 1u64 }
+    if id == "TXXX" || start == 4 {
+        if start > data.len() { return move data }
+        let (_, next) = terminator(data[..], start, data[0])
+        start = next
+    }
+    let end = data.len()
+    while end >= start + width && data[end - 1] == 0u8 && (width == 1 || data[end - 2] == 0u8) { end -= width }
+    data[..end].to_vec()
+}
+
 /// Re-encodes text that ID3v2.3 cannot express.
 priv fn downgraded(id: str, move data: Vec<u8>) -> Vec<u8> {
-    if data.is_empty() || data[0] < 2u8 || data[0] > 3u8 { return move data }
+    if data.is_empty() || data[0] < 2u8 || data[0] > 3u8 { return unterminated(id, move data) }
     let encoding = data[0]
     let textual = id.starts_with("T") && id != "TXXX"
     let out = std.bytes.Bytes.new()
