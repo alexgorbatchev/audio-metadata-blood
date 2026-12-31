@@ -21,10 +21,11 @@ Lock {
       name: "cli_deps"
       url: "https://github.com/alexgorbatchev/cli-deps-blood.git"
       version: "0.1.0"
-      commit: "6270b8e7bbba5d5b724229c36829f9bff1c90d17"
-      hash: "blake3:3421bbadef4dec8fe3ea0fc9658fde0d74dd0d3ce3e57bee938dc786ffacdf17"
+      commit: "b7825710608013aeacb1789d3bc936bc5817e3fd"
+      hash: "blake3:f49c977ee60e02bc476733bc6df2b4bab2fbd0c4f303927f056afd75ebe5bbba"
       deps: ["tar", "zip"]
       caps: [.Env, .Fs, .Process]
+      allow_ffi: true
     }
     LockedDep {
       name: "shazam"
