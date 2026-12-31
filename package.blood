@@ -5,7 +5,7 @@ Package {
     test_caps: [.Process, .Fs, .Env, .Clock, .Random, .Net, .Scheduler]
     deps: [
         Dep { name: "chromaprint", source: .Git { url: "https://github.com/alexgorbatchev/chromaprint-blood.git", rev: "fa99155eb2f1df484bcca81f4faa8295c7d8b451" } },
-        Dep { name: "cli_deps", source: .Git { url: "https://github.com/alexgorbatchev/cli-deps-blood.git", rev: "b7825710608013aeacb1789d3bc936bc5817e3fd" }, caps: [.Fs, .Env, .Process], allow_ffi: true },
+        Dep { name: "cli_deps", source: .Git { url: "https://github.com/alexgorbatchev/cli-deps-blood.git", rev: "e70ff05ccf31c7764e9010202f965f18d025cbed" }, caps: [.Fs, .Env, .Process], allow_ffi: true },
         Dep { name: "shazam", source: .Git { url: "https://github.com/alexgorbatchev/shazam-blood.git", rev: "88768b2ea529b1008a1b143c3358363ef822463c" }, caps: [.Process, .Clock, .Random, .Fs, .Env] },
     ]
     grants: [
