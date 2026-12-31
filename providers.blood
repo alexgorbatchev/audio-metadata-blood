@@ -279,7 +279,7 @@ pub fn Resolver.shazam(r: Resolver, path: str, token: CancellationToken, cancel:
     needs { std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } fails { Error } {
     check_cancel(token, cancel)?
     let client = try { shazam.Client.new(shazam.Config { ffmpeg: r.tools.ffmpeg.clone(), curl: r.tools.curl.clone(),
-        recognition_url: r.endpoints.shazam_recognition.clone(), timeout_seconds: 15, attempts: 1 })? } catch {
+        recognition_url: r.endpoints.shazam_recognition.clone(), timeout_seconds: 15 })? } catch {
         _ => fail Error.Provider { message: "could not configure Shazam" },
     }
     let response = try {
