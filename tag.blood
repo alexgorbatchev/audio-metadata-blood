@@ -7,12 +7,11 @@ pub struct TagUpdate {
     pub genre: Option<str> = .None
     pub date: Option<str> = .None
     pub comment: Option<str> = .None
-    /// Encoded front cover. Normalized to a 1400px square JPEG by default.
+    /// Encoded cover that replaces every embedded picture. Normalized to a
+    /// 1400px square JPEG by default.
     pub artwork: Option<Vec<u8>> = .None
     /// Keep the validated JPEG or PNG's original bytes and dimensions.
     pub prepared_artwork: bool = false
-    /// Remove all embedded pictures while adding a new front cover.
-    pub replace_all_artwork: bool = false
 }
 
 pub fn clean_filename(raw: str) -> str {
@@ -128,17 +127,6 @@ priv fn extension(path: str) -> str {
     if pieces.len() < 2 { "" } else { pieces[pieces.len() - 1].clone() }
 }
 
-priv fn muxer(ext: str) -> str fails { Error } {
-    match std.text.lower(ext) {
-        "mp3" => "mp3",
-        "m4a" => "ipod",
-        "flac" => "flac",
-        "opus" => "opus",
-        "ogg" => "ogg",
-        _ => fail Error.Invalid { message: "unsupported audio tag container" },
-    }
-}
-
 priv fn publish(staged: str, source: str, target: str, token: CancellationToken,
     cancel: Option<view std.tasks.CancelSource>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let source_stat = std.sys.Fs.stat(source)?
@@ -162,22 +150,6 @@ priv fn publish(staged: str, source: str, target: str, token: CancellationToken,
 
 priv fn destination_exists(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.lstat(path)?; true } catch { std.sys.IoError { .. } => false }
-}
-
-priv fn tag_arg(mut args: Vec<str>, key: str, value: Option<str>) {
-    if value is .Some(text_value) {
-        args.push("-metadata")
-        args.push("${key}=${text_value}")
-    }
-}
-
-priv fn append_updates(mut args: Vec<str>, update: TagUpdate) {
-    tag_arg(mut args, "title", update.title)
-    tag_arg(mut args, "artist", update.artist)
-    tag_arg(mut args, "album", update.album)
-    tag_arg(mut args, "genre", update.genre)
-    tag_arg(mut args, "date", update.date)
-    tag_arg(mut args, "comment", update.comment)
 }
 
 priv fn picture_block(bytes: [u8], info: CoverInfo) -> str {
@@ -205,66 +177,42 @@ pub fn write(tools: Tools, source: str, target: str, update: TagUpdate, token: C
     if std.sys.Fs.lstat(source)?.kind != .File {
         fail Error.Invalid { message: "source must be a regular file" }
     }
-    let format = muxer(extension(source))?
-    let ogg = format == "ogg" || format == "opus"
     let dir = stage(parent(target))?
     defer remove_stage(dir)
     let staged = std.path.join(dir, "audio")
     let picture_path = std.path.join(dir, "cover")
-    let picture: Option<CoverInfo> = if update.artwork is .Some(artwork) {
-        .Some(stage_cover(tools, picture_path, artwork[..], update.prepared_artwork, token, cancel)?)
-    } else { .None }
-    if ogg {
-        let cover = ""
-        if picture is .Some(info) {
-            let bytes = std.sys.Fs.read(picture_path)?
-            cover = picture_block(bytes[..], info)
-        }
-        write_ogg(source, staged, format == "opus", update, cover, token, cancel)?
-        publish(staged, source, target, token, cancel)?
-        return target.clone()
+    let cover: Option<Picture> = .None
+    if update.artwork is .Some(artwork) {
+        let info = stage_cover(tools, picture_path, artwork[..], update.prepared_artwork, token, cancel)?
+        let mime = if info.codec == "png" { "image/png" } else { "image/jpeg" }
+        cover = .Some(Picture { mime, data: std.sys.Fs.read(picture_path)? })
     }
-    let args: Vec<str> = ["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-i", "file:${source}"]
-    let replacement = picture.is_some()
-    if replacement {
-        args.push("-protocol_whitelist")
-        args.push("file,pipe")
-        args.push("-i")
-        args.push("file:${picture_path}")
-    }
-    let bytes = probe(tools, source, cancel)?
-    let doc = parse(bytes[..])?
-    let .Some(streams) = doc.root().get("streams") else { fail Error.Invalid { message: "missing audio streams" } }
-    let items = streams.elems()
-    let videos = 0u64
-    let audio = false
-    while items.next(streams) is .Some(stream) {
-        if text(stream, "codec_type") == "audio" { audio = true }
-        let attached = attached_picture(stream)
-        if replacement && attached && (update.replace_all_artwork || front_cover(stream)) { continue }
-        let index = uint(number(stream, "index"))
-        args.push("-map")
-        args.push("0:${index}")
-        if text(stream, "codec_type") == "video" { videos += 1 }
-    }
-    if !audio { fail Error.Invalid { message: "file has no audio stream" } }
-    if replacement {
-        args.push("-map")
-        args.push("1:v:0")
-        args.push("-disposition:v:${videos}")
-        args.push("attached_pic")
-        args.push("-metadata:s:v:${videos}")
-        args.push("comment=Cover (front)")
-    }
-    append_updates(mut args, update)
-    args.push("-c")
-    args.push("copy")
-    args.push("-f")
-    args.push(format)
-    args.push("file:${staged}")
-    run(tools.ffmpeg, args[..], 1024 * 1024, 90, cancel)?
+    write_native(source, staged, extension(source), update, cover, token, cancel)?
     publish(staged, source, target, token, cancel)?
     target.clone()
+}
+
+/// Dimensions of a staged picture, read from its own header.
+priv fn picture_info(picture: Picture) -> CoverInfo {
+    let data = picture.data[..]
+    if picture.mime == "image/png" && data.len() >= 26 {
+        let channels = match data[25] { 2u8 => 3u32, 4u8 => 2u32, 6u8 => 4u32, _ => 1u32 }
+        return CoverInfo { codec: "png", width: be32(data, 16), height: be32(data, 20),
+            depth: data[24].to_u32() * channels }
+    }
+    let at = 2u64
+    while at + 9 < data.len() && data[at] == 255u8 {
+        let marker = data[at + 1]
+        let length = (data[at + 2].to_u64() << 8) | data[at + 3].to_u64()
+        if marker >= 0xC0u8 && marker <= 0xCFu8 && marker != 0xC4u8 && marker != 0xC8u8 && marker != 0xCCu8 {
+            return CoverInfo { codec: "mjpeg",
+                height: (data[at + 5].to_u32() << 8) | data[at + 6].to_u32(),
+                width: (data[at + 7].to_u32() << 8) | data[at + 8].to_u32(),
+                depth: data[at + 4].to_u32() * data[at + 9].to_u32() }
+        }
+        at += 2 + length
+    }
+    CoverInfo { codec: "mjpeg", width: 0, height: 0 }
 }
 
 priv fn numbered(dir: str, stem: str, ext: str, n: u64) -> str {

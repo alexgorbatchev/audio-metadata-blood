@@ -79,16 +79,25 @@ priv fn append_comment(mut bytes: std.bytes.Bytes, value: [u8]) {
     bytes.push_bytes(value)
 }
 
-priv fn existing_front(value: str) -> bool {
-    if value.len() < 8 { return false }
-    // Two base64 groups contain the four-byte big-endian picture type.
-    let encoded = std.bytes.of_str(value)
-    let raw = try { std.enc.base64_decode_vec(encoded[..8], .Standard)? } catch { std.Malformed => return false }
-    raw.len() >= 4 && raw[0] == 0 && raw[1] == 0 && raw[2] == 0 && raw[3] == 3
+/// Where a Vorbis comment list is stored, which decides what surrounds it.
+@derive(Copy)
+priv enum OggCodec {
+    Vorbis,
+    Opus,
+    Speex,
+    Flac,
 }
 
-priv fn rewrite_comment(packet: [u8], opus: bool, update: TagUpdate, cover: str) -> Vec<u8> fails { Error } {
-    let prefix: Vec<u8> = if opus { std.bytes.of_str("OpusTags") } else { [3, 118, 111, 114, 98, 105, 115] }
+/// Rewrites a comment list. `cover` is a new picture to store as a comment;
+/// `replace_pictures` drops the stored ones.
+priv fn rewrite_comment(packet: [u8], codec: OggCodec, update: TagUpdate, cover: str, replace_pictures: bool)
+    -> Vec<u8> fails { Error } {
+    let prefix: Vec<u8> = match codec {
+        .Vorbis => [3, 118, 111, 114, 98, 105, 115],
+        .Opus => std.bytes.of_str("OpusTags"),
+        .Speex | .Flac => [],
+    }
+    let framed = match codec { .Vorbis => true, _ => false }
     if packet.len() < prefix.len() || packet[..prefix.len()].to_vec() != prefix { fail malformed_ogg() }
     let reader = std.bytes.Reader.new(packet[prefix.len()..])
     let vendor = read_comment_part(mut reader)?.to_vec()
@@ -104,9 +113,8 @@ priv fn rewrite_comment(packet: [u8], opus: bool, update: TagUpdate, cover: str)
         let value = std.text.from_utf8_lossy(comment)
         let sep = try { value.find("=")? } catch { std.NotFound => 0u64 }
         let key = std.text.lower(value[..sep])
-        let replacing_picture = !cover.is_empty() &&
-            ((key == "metadata_block_picture" && (update.replace_all_artwork || existing_front(value[sep + 1..]))) ||
-             (update.replace_all_artwork && (key == "coverart" || key == "coverartmime")))
+        let replacing_picture = replace_pictures &&
+            (key == "metadata_block_picture" || key == "coverart" || key == "coverartmime")
         let skip = (update.comment.is_some() && key == "description") ||
             (update.date.is_some() && key == "year") || replacing_picture
         for change in changes {
@@ -128,18 +136,18 @@ priv fn rewrite_comment(packet: [u8], opus: bool, update: TagUpdate, cover: str)
         append_comment(mut comments, bytes[..])
         written += 1
     }
-    if !opus && !(reader.u8() is .Some(1)) { fail malformed_ogg() }
+    if framed && !(reader.u8() is .Some(1)) { fail malformed_ogg() }
     let out = std.bytes.Bytes.new()
     out.push_bytes(prefix[..])
     append_comment(mut out, vendor[..])
     out.push_u32_le(written)
     out.push_bytes(comments.view_of())
-    if !opus { out.push_byte(1) }
+    if framed { out.push_byte(1) }
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn rewrite_pages(out: std.sys.AtomicFile, source: str, opus: bool, update: TagUpdate, cover: str,
-    token: CancellationToken, cancel: Option<view std.tasks.CancelSource>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn rewrite_pages(out: std.sys.AtomicFile, source: str, codec: OggCodec, update: TagUpdate, cover: str,
+    replace_pictures: bool, token: CancellationToken, cancel: Option<view std.tasks.CancelSource>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let length = std.sys.Fs.stat(source)?.len
     let fd = std.sys.Fs.open(source, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -151,7 +159,8 @@ priv fn rewrite_pages(out: std.sys.AtomicFile, source: str, opus: bool, update: 
         fail malformed_ogg()
     }
     let magic = std.text.from_utf8_lossy(first.body[..std.num.min(first.body.len(), 8u64)])
-    if (opus && magic != "OpusHead") || (!opus && !magic.starts_with("\x01vorbis")) { fail malformed_ogg() }
+    let expected = match codec { .Vorbis => "\x01vorbis", .Opus => "OpusHead", _ => "Speex   " }
+    if !magic.starts_with(expected) { fail malformed_ogg() }
     out.write_all(first.header[..])?
     out.write_all(first.segments[..])?
     out.write_all(first.body[..])?
@@ -174,7 +183,7 @@ priv fn rewrite_pages(out: std.sys.AtomicFile, source: str, opus: bool, update: 
             if seg == 255 { continue }
             packet.push_bytes(page.body[..bytes])
             if packet.len() > 64 * 1024 * 1024 { fail malformed_ogg() }
-            let updated = rewrite_comment(packet.view_of(), opus, update, cover)?
+            let updated = rewrite_comment(packet.view_of(), codec, update, cover, replace_pictures)?
             let remaining = updated.len()
             let offset = 0u64
             let continued = false
@@ -228,14 +237,4 @@ priv fn rewrite_pages(out: std.sys.AtomicFile, source: str, opus: bool, update: 
         }
     }
     if at != length { fail malformed_ogg() }
-}
-
-priv fn write_ogg(source: str, staged: str, opus: bool, update: TagUpdate, cover: str, token: CancellationToken,
-    cancel: Option<view std.tasks.CancelSource> = .None)
-    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    let out = std.sys.AtomicFile.create(staged, 0o600)?
-    try { rewrite_pages(out, source, opus, update, cover, token, cancel)? } catch {
-        error => { std.sys.AtomicFile.abort(move out); fail error },
-    }
-    std.sys.AtomicFile.commit(move out)?
 }

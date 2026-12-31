@@ -33,14 +33,14 @@ let destination = audio_metadata.write(tools, source, target, audio_metadata.Tag
 ```
 
 - `inspect` reports the first audio stream, merged tags with container precedence, and attached artwork dimensions. `Inspection.json()` uses the same field names as the Rust crate, including `path`, `duration_seconds`, `bit_rate_kbps`, `sample_rate_hz`, `bpm`, `tags`, and the artwork fields.
-- `write` edits MP3, M4A, FLAC, Opus, and Vorbis Ogg files. `.None` leaves a tag alone, and `.Some("")` clears it. `apply` uses metadata and provenance to create a filename and comment, and `clean_output` publishes a byte-for-byte copy under a cleaned name. Both number occupied filenames.
+- `write` edits MP3, AAC, FLAC, MP4 and M4A, Vorbis, Opus and Speex Ogg, WAV, and AIFF files. It tells the format by content, not by extension. `.None` leaves a tag alone, and `.Some("")` clears it. `apply` uses metadata and provenance to create a filename and comment, and `clean_output` publishes a byte-for-byte copy under a cleaned name. Both number occupied filenames.
 - `square_art` accepts bounded JPEG, PNG, and WebP input and center-crops it to a 1400 × 1400 JPEG. `TagUpdate.artwork` and `apply` use this normalization by default. Set `prepared_artwork: true` on a `TagUpdate` to preserve the original JPEG or PNG bytes and dimensions. Prepared images must decode successfully and fit within 20 MiB, 16,000 pixels on either side, and 32 megapixels.
-- Adding artwork normally replaces the recognized front cover. Set `replace_all_artwork: true` to replace every attached picture with the new cover, including legacy `COVERART` and `COVERARTMIME` comments in Ogg and Opus. Without new artwork, existing pictures are retained.
+- New artwork replaces every attached picture, including legacy `COVERART` comments in Ogg files. Without new artwork, existing pictures are retained.
 - `Tools.managed` checks for executables through `cli_deps` without installing them. `Tools` also accepts explicit paths for FFmpeg, FFprobe, and curl.
 
 New targets are published with a no-clobber hard link from a private staging directory on the same filesystem. Pass the same path for both arguments to replace the source atomically. The directory must support hard links for newly named output. The caller owns source removal after a successful copy. Paths are UTF-8 strings. Publication is atomic for readers of the destination, with no power-loss durability guarantee.
 
-Ogg and Opus edits rewrite native comment packets while retaining audio packet data and granule positions. The writer expects a Vorbis or Opus identification header on the first page and a contiguous comment packet. MP3, M4A, and FLAC use FFmpeg stream copy, so tag and picture round-tripping in those formats depends on what the muxer supports.
+Tags are written natively and match the Rust crate's layout. Only edited fields change: other ID3 frames, comments, atoms and chunks stay, and audio bytes are copied unchanged. ID3v2 tags are written as version 2.3 with UTF-16 text, and an ID3v1 block is merged into them. WAV files keep an INFO list, plus an ID3v2 tag when they have artwork or already had one. MP4 sample offsets are adjusted when the metadata grows. Compressed or encrypted ID3 frames are not carried over.
 
 ## Resolve metadata
 

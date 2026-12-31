@@ -16,7 +16,7 @@ priv fn cancel_at_marker(marker: str, source: std.tasks.CancelSource) -> bool
     wait_marker(marker, 3000000000)?
 }
 
-test "live cancellation stops a remux process group and discards its partial staging" {
+test "live cancellation stops the artwork process group and discards its partial staging" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let temp = std.r#test.TempDir.with_prefix("audio-metadata-cancel-remux")?
         defer std.r#test.TempDir.close(move temp)?
@@ -30,6 +30,7 @@ test "live cancellation stops a remux process group and discards its partial sta
         let token = CancellationToken {}
         let cancel = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move cancel)
+        let cover = make_cover(tools)?
         generate(tools, source, "flac", "1")?
         let original = std.sys.Fs.read(source)?
         let update = TagUpdate { title: .Some("Completed") }
@@ -39,7 +40,8 @@ test "live cancellation stops a remux process group and discards its partial sta
             let worker = fork { cancel_at_marker(marker, cancel)? }
             let start = std.perf.now_ns()
             let failure = try {
-                write(stub, source, interrupted, TagUpdate {}, token, .Some(cancel))?
+                write(stub, source, interrupted, TagUpdate { artwork: .Some(cover.clone()), prepared_artwork: true },
+                    token, .Some(cancel))?
                 Option.None<Error>
             } catch {
                 std.sys.IoError { kind, .. } => .Some(Error.Tool { message: kind.message() }),

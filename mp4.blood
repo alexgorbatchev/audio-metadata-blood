@@ -1,0 +1,250 @@
+namespace audio_metadata
+
+// MP4 keeps tags in moov/udta/meta/ilst. Growing moov moves whatever follows it,
+// so the tables holding file offsets are moved with it.
+
+priv struct Atom {
+    name: str
+    at: u64
+    header: u64
+    size: u64
+}
+
+/// The atoms between `from` and `to`; a malformed size ends the walk with an error.
+priv fn atoms(data: [u8], from: u64, to: u64) -> Vec<Atom> fails { Error } {
+    let found: Vec<Atom> = []
+    let at = from
+    while at + 8 <= to {
+        let size = be32(data, at).to_u64()
+        let header = 8u64
+        if size == 1 && at + 16 <= to { size = be64(data, at + 8); header = 16 }
+        else if size == 0 { size = to - at }
+        if size < header || size > to - at { fail corrupt() }
+        found.push(Atom { name: std.text.from_utf8_lossy(data[at + 4..at + 8]), at, header, size })
+        at += size
+    }
+    move found
+}
+
+/// An atom's four-byte type, which may start with the non-UTF-8 copyright byte.
+priv fn named(data: [u8], atom: Atom, name: str) -> bool { is_tag(data, atom.at + 4, name) }
+
+priv fn typed(data: [u8], atom: Atom, lead: u8, rest: str) -> bool {
+    data[atom.at + 4] == lead && is_tag(data, atom.at + 5, rest)
+}
+
+priv fn mp4_atom(name: [u8], body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be((body.len() + 8).to_u32())
+    append_all(mut out, name)
+    append_all(mut out, body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn data_item(name: [u8], kind: u32, value: [u8]) -> Vec<u8> {
+    let data = std.bytes.Bytes.new()
+    data.push_u32_be(kind)
+    data.push_u32_be(0)
+    append_all(mut data, value)
+    let inner = mp4_atom(std.bytes.of_str("data")[..], data.view_of())
+    mp4_atom(name, inner[..])
+}
+
+priv fn edit_ilst(data: [u8], from: u64, to: u64, update: TagUpdate, cover: Option<Picture>) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    for item in atoms(data, from, to)? {
+        let removed = (update.title.is_some() && typed(data, item, 0xA9u8, "nam")) ||
+            (update.artist.is_some() && typed(data, item, 0xA9u8, "ART")) ||
+            (update.album.is_some() && typed(data, item, 0xA9u8, "alb")) ||
+            (update.genre.is_some() && (typed(data, item, 0xA9u8, "gen") || named(data, item, "gnre"))) ||
+            (update.date.is_some() && typed(data, item, 0xA9u8, "day")) ||
+            (update.comment.is_some() && typed(data, item, 0xA9u8, "cmt")) ||
+            (cover.is_some() && named(data, item, "covr"))
+        if !removed { append_all(mut out, data[item.at..item.at + item.size]) }
+    }
+    let edits: Vec<(str, Option<str>)> = [("nam", update.title.clone()), ("ART", update.artist.clone()),
+        ("alb", update.album.clone()), ("gen", update.genre.clone()), ("day", update.date.clone()),
+        ("cmt", update.comment.clone())]
+    for change in edits {
+        let (suffix, value) = change
+        if value is .Some(text) && !text.is_empty() {
+            let name: Vec<u8> = [0xA9u8]
+            for i in 0u64..suffix.len() { name.push(suffix.byte(i)) }
+            let item = data_item(name[..], 1, std.bytes.of_str(text)[..])
+            append_all(mut out, item[..])
+        }
+    }
+    if cover is .Some(picture) {
+        let kind = if picture.mime == "image/png" { 14u32 } else { 13u32 }
+        let item = data_item(std.bytes.of_str("covr")[..], kind, picture.data[..])
+        append_all(mut out, item[..])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn metadata_handler() -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u64_be(0u64)
+    body.push_str("mdirappl")
+    for _ in 0u64..9 { body.push_byte(0) }
+    mp4_atom(std.bytes.of_str("hdlr")[..], body.view_of())
+}
+
+/// `meta` is a full box in MP4 files and a plain one in some QuickTime files.
+priv fn meta_children(data: [u8], meta: Atom) -> u64 {
+    let start = meta.at + meta.header
+    if is_tag(data, start + 4, "hdlr") { start } else { start + 4 }
+}
+
+priv fn edit_meta(data: [u8], meta: Option<Atom>, update: TagUpdate, cover: Option<Picture>) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let found = false
+    if meta is .Some(atom) {
+        let start = meta_children(data, atom)
+        append_all(mut out, data[atom.at + atom.header..start])
+        for child in atoms(data, start, atom.at + atom.size)? {
+            if named(data, child, "ilst") {
+                let items = edit_ilst(data, child.at + child.header, child.at + child.size, update, cover)?
+                let ilst = mp4_atom(std.bytes.of_str("ilst")[..], items[..])
+                append_all(mut out, ilst[..])
+                found = true
+            } else { append_all(mut out, data[child.at..child.at + child.size]) }
+        }
+    } else {
+        out.push_u32_be(0)
+        let handler = metadata_handler()
+        append_all(mut out, handler[..])
+    }
+    if !found {
+        let items = edit_ilst(data, 0, 0, update, cover)?
+        let ilst = mp4_atom(std.bytes.of_str("ilst")[..], items[..])
+        append_all(mut out, ilst[..])
+    }
+    mp4_atom(std.bytes.of_str("meta")[..], out.view_of())
+}
+
+priv fn edit_udta(data: [u8], udta: Option<Atom>, update: TagUpdate, cover: Option<Picture>) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let found = false
+    if udta is .Some(atom) {
+        for child in atoms(data, atom.at + atom.header, atom.at + atom.size)? {
+            if !found && named(data, child, "meta") {
+                let meta = edit_meta(data, .Some(child.clone()), update, cover)?
+                append_all(mut out, meta[..])
+                found = true
+            } else { append_all(mut out, data[child.at..child.at + child.size]) }
+        }
+    }
+    if !found {
+        let meta = edit_meta(data, .None, update, cover)?
+        append_all(mut out, meta[..])
+    }
+    mp4_atom(std.bytes.of_str("udta")[..], out.view_of())
+}
+
+priv fn edit_moov(data: [u8], update: TagUpdate, cover: Option<Picture>) -> Vec<u8> fails { Error } {
+    let top = atoms(data, 0, data.len())?
+    let moov = top[0].clone()
+    let out = std.bytes.Bytes.new()
+    let found = false
+    for child in atoms(data, moov.header, moov.size)? {
+        if !found && named(data, child, "udta") {
+            let udta = edit_udta(data, .Some(child.clone()), update, cover)?
+            append_all(mut out, udta[..])
+            found = true
+        } else { append_all(mut out, data[child.at..child.at + child.size]) }
+    }
+    if !found {
+        let udta = edit_udta(data, .None, update, cover)?
+        append_all(mut out, udta[..])
+    }
+    mp4_atom(std.bytes.of_str("moov")[..], out.view_of())
+}
+
+/// How far data after `boundary` moved.
+@derive(Copy)
+priv struct Shift {
+    boundary: u64
+    before: u64
+    after: u64
+}
+
+priv fn moved(mut data: Vec<u8>, at: u64, wide: bool, shift: Shift) fails { Error } {
+    if at + (if wide { 8u64 } else { 4u64 }) > data.len() { fail corrupt() }
+    let value = if wide { be64(data[..], at) } else { be32(data[..], at).to_u64() }
+    if value < shift.boundary { return }
+    let next = value + shift.after - shift.before
+    if !wide && next > 4294967295 { fail Error.Invalid { message: "writing tags: the file is too large" } }
+    let bytes = if wide { 8u64 } else { 4u64 }
+    for i in 0u64..bytes { data[at + i] = (next >> ((bytes - 1 - i) * 8).to_u32()).to_u8() }
+}
+
+/// Rewrites every absolute file offset stored under the atoms in `from..to`.
+priv fn move_offsets(mut data: Vec<u8>, from: u64, to: u64, shift: Shift) fails { Error } {
+    for atom in atoms(data[..], from, to)? {
+        let body = atom.at + atom.header
+        let end = atom.at + atom.size
+        if atom.name == "moov" || atom.name == "trak" || atom.name == "mdia" || atom.name == "minf" ||
+            atom.name == "stbl" || atom.name == "moof" || atom.name == "traf" || atom.name == "mfra" {
+            move_offsets(mut data, body, end, shift)?
+        } else if (atom.name == "stco" || atom.name == "co64") && body + 8 <= end {
+            let wide = atom.name == "co64"
+            let step = if wide { 8u64 } else { 4u64 }
+            for i in 0u64..be32(data[..], body + 4).to_u64() { moved(mut data, body + 8 + i * step, wide, shift)? }
+        } else if atom.name == "tfhd" && body + 16 <= end && (data[body + 3] & 1u8) == 1u8 {
+            moved(mut data, body + 8, true, shift)?
+        } else if atom.name == "tfra" && body + 16 <= end {
+            let wide = data[body] == 1u8
+            let sizes = be32(data[..], body + 8)
+            let trail = (((sizes >> 4) & 3u32) + ((sizes >> 2) & 3u32) + (sizes & 3u32) + 3u32).to_u64()
+            let word = if wide { 8u64 } else { 4u64 }
+            for i in 0u64..be32(data[..], body + 12).to_u64() {
+                moved(mut data, body + 16 + i * (2 * word + trail) + word, wide, shift)?
+            }
+        }
+    }
+}
+
+priv fn top_atoms(edit: Edit) -> Vec<Atom> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let found: Vec<Atom> = []
+    let at = 0u64
+    while at + 8 <= edit.length {
+        let head = read_at(edit, at, std.num.min(edit.length - at, 16u64))?
+        let size = be32(head[..], 0).to_u64()
+        let header = 8u64
+        if size == 1 && head.len() == 16 { size = be64(head[..], 8); header = 16 }
+        else if size == 0 { size = edit.length - at }
+        if size < header || size > edit.length - at { fail corrupt() }
+        found.push(Atom { name: std.text.from_utf8_lossy(head[4..8]), at, header, size })
+        at += size
+    }
+    move found
+}
+
+priv fn write_mp4(edit: Edit, out: std.sys.AtomicFile, cancel: Option<view std.tasks.CancelSource>)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let top = top_atoms(edit)?
+    let moov: Option<Atom> = .None
+    for atom in top {
+        if atom.name == "moov" { moov = .Some(atom.clone()); break }
+    }
+    let .Some(found) = moov else { fail corrupt() }
+    let old = read_tag(edit, found.at, found.size)?
+    let replacement = edit_moov(old[..], edit.update, edit.cover)?
+    let shift = Shift { boundary: found.at + found.size, before: found.size, after: replacement.len() }
+    let end = replacement.len()
+    move_offsets(mut replacement, 0, end, shift)?
+    for atom in top {
+        check_cancel(edit.token, cancel)?
+        if atom.at == found.at {
+            append_bytes(out, replacement[..])?
+        } else if atom.name == "moof" || atom.name == "mfra" {
+            let fragment = read_tag(edit, atom.at, atom.size)?
+            let size = fragment.len()
+            move_offsets(mut fragment, 0, size, shift)?
+            append_bytes(out, fragment[..])?
+        } else {
+            copy_range(edit, out, atom.at, atom.at + atom.size, cancel)?
+        }
+    }
+}

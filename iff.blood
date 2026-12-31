@@ -1,0 +1,210 @@
+namespace audio_metadata
+
+// WAV and AIFF hold their tags in chunks beside the audio.
+
+priv struct Chunk {
+    id: str
+    at: u64
+    size: u64
+}
+
+priv fn chunks(edit: Edit, little: bool) -> Vec<Chunk> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let found: Vec<Chunk> = []
+    let at = 12u64
+    while at + 8 <= edit.length {
+        let header = read_at(edit, at, 8)?
+        let size = (if little { le32(header[..], 4) } else { be32(header[..], 4) }).to_u64()
+        if size > edit.length - at - 8 { fail corrupt() }
+        found.push(Chunk { id: std.text.from_utf8_lossy(header[..4]), at: at + 8, size })
+        at += 8 + size + (size & 1)
+    }
+    move found
+}
+
+priv fn chunk_bytes(id: str, data: [u8], little: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(id)
+    if little { out.push_u32_le(data.len().to_u32()) } else { out.push_u32_be(data.len().to_u32()) }
+    append_all(mut out, data)
+    if (data.len() & 1) == 1 { out.push_byte(0) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A replacement for one chunk; an empty one removes it.
+priv struct Change {
+    at: u64
+    bytes: Vec<u8>
+}
+
+priv fn write_chunks(edit: Edit, out: std.sys.AtomicFile, found: Vec<Chunk>, changes: Vec<Change>, added: Vec<u8>,
+    little: bool, cancel: Option<view std.tasks.CancelSource>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let total = 4 + added.len()
+    for chunk in found {
+        let size = 8 + chunk.size + (chunk.size & 1)
+        for change in changes {
+            if change.at == chunk.at { size = change.bytes.len(); break }
+        }
+        total += size
+    }
+    if total > 4294967295 { fail Error.Invalid { message: "writing tags: the file is too large" } }
+    let outer = read_at(edit, 0, 12)?
+    let header = std.bytes.Bytes.new()
+    append_all(mut header, outer[..4])
+    if little { header.push_u32_le(total.to_u32()) } else { header.push_u32_be(total.to_u32()) }
+    append_all(mut header, outer[8..12])
+    append_bytes(out, header.view_of())?
+    for chunk in found {
+        let replaced = for change in changes {
+            if change.at == chunk.at {
+                append_bytes(out, change.bytes[..])?
+                break true
+            }
+        } else { false }
+        if !replaced {
+            copy_range(edit, out, chunk.at - 8, chunk.at + chunk.size, cancel)?
+            if (chunk.size & 1) == 1 { append_bytes(out, [0u8])? }
+        }
+    }
+    append_bytes(out, added[..])?
+}
+
+priv struct Info {
+    key: str
+    value: Vec<u8>
+}
+
+priv fn info_items(list: [u8]) -> Vec<Info> fails { Error } {
+    let items: Vec<Info> = []
+    let at = 4u64
+    while at + 8 <= list.len() {
+        let size = le32(list, at + 4).to_u64()
+        if size > list.len() - at - 8 { fail corrupt() }
+        let value = list[at + 8..at + 8 + size].to_vec()
+        while !value.is_empty() && value[value.len() - 1] == 0u8 { value = value[..value.len() - 1].to_vec() }
+        items.push(Info { key: std.text.from_utf8_lossy(list[at..at + 4]), value: move value })
+        at += 8 + size + (size & 1)
+    }
+    move items
+}
+
+priv fn info_list(items: Vec<Info>) -> Vec<u8> {
+    if items.is_empty() { return [] }
+    let list = std.bytes.Bytes.new()
+    list.push_str("INFO")
+    for item in items {
+        let value = item.value.clone()
+        value.push(0u8)
+        let chunk = chunk_bytes(item.key, value[..], true)
+        append_all(mut list, chunk[..])
+    }
+    chunk_bytes("LIST", list.view_of(), true)
+}
+
+priv fn edit_info(move items: Vec<Info>, update: TagUpdate) -> Vec<Info> {
+    let edits: Vec<(str, Option<str>)> = [("INAM", update.title.clone()), ("IART", update.artist.clone()),
+        ("IPRD", update.album.clone()), ("IGNR", update.genre.clone()), ("ICRD", update.date.clone()),
+        ("ICMT", update.comment.clone())]
+    let result = move items
+    for change in edits {
+        let (key, value) = change
+        if value is .Some(text) {
+            let kept: Vec<Info> = []
+            for item in result {
+                if item.key != key { kept.push(item.clone()) }
+            }
+            if !text.is_empty() { kept.push(Info { key: key.clone(), value: std.bytes.of_str(text) }) }
+            result = move kept
+        }
+    }
+    move result
+}
+
+/// The ID3v2 frames for an INFO list, which a new ID3v2 tag must hold too.
+priv fn info_frames(items: Vec<Info>) -> Vec<Frame> {
+    let frames: Vec<Frame> = []
+    for item in items {
+        let value = std.text.from_utf8_lossy(item.value[..])
+        let id = match item.key {
+            "INAM" => "TIT2", "IART" => "TPE1", "IPRD" => "TALB", "IGNR" => "TCON", "ISFT" => "TSSE",
+            "ITRK" => "TRCK", "ICOP" => "TCOP", "IMUS" => "TCOM", "ILNG" => "TLAN",
+            _ => "",
+        }
+        if !id.is_empty() { frames.push(text_frame(id, value)) }
+        else if item.key == "ICMT" { frames.push(comment_frame(value)) }
+        else if item.key == "ICRD" { date_frames(mut frames, value) }
+    }
+    move frames
+}
+
+priv fn write_wav(edit: Edit, out: std.sys.AtomicFile, cancel: Option<view std.tasks.CancelSource>)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let found = chunks(edit, true)?
+    let changes: Vec<Change> = []
+    let items: Vec<Info> = []
+    let list_at = 0u64
+    let frames: Vec<Frame> = []
+    let tagged = false
+    for chunk in found {
+        if chunk.id == "LIST" && chunk.size >= 4 && is_tag(read_at(edit, chunk.at, 4)?[..], 0, "INFO") {
+            let list = read_tag(edit, chunk.at, chunk.size)?
+            for item in info_items(list[..])? { items.push(item.clone()) }
+            changes.push(Change { at: chunk.at, bytes: [] })
+            if list_at == 0 { list_at = chunk.at }
+        } else if chunk.id == "id3 " || chunk.id == "ID3 " {
+            let tag = read_tag(edit, chunk.at, chunk.size)?
+            frames = parse_id3(tag[..])?
+            tagged = true
+            changes.push(Change { at: chunk.at, bytes: [] })
+        }
+    }
+    // Readers prefer ID3v2, so a new tag must hold the other values too.
+    if !tagged && edit.cover.is_some() { frames = info_frames(items); tagged = true }
+    let list = info_list(edit_info(move items, edit.update))
+    let added: Vec<u8> = []
+    if list_at == 0 { for byte in list { added.push(byte) } }
+    else {
+        for change in mut changes {
+            if change.at == list_at { change.bytes = list.clone() }
+        }
+    }
+    if tagged {
+        let tag = render_id3(edit_id3(move frames, edit.update, edit.cover))?
+        if !tag.is_empty() { for byte in chunk_bytes("ID3 ", tag[..], true) { added.push(byte) } }
+    }
+    write_chunks(edit, out, found, changes, added, true, cancel)?
+}
+
+priv fn write_aiff(edit: Edit, out: std.sys.AtomicFile, cancel: Option<view std.tasks.CancelSource>)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let found = chunks(edit, false)?
+    let changes: Vec<Change> = []
+    let frames: Vec<Frame> = []
+    let tagged = false
+    let text: Vec<Frame> = []
+    for chunk in found {
+        if chunk.id == "ID3 " || chunk.id == "id3 " {
+            let tag = read_tag(edit, chunk.at, chunk.size)?
+            frames = parse_id3(tag[..])?
+            tagged = true
+            changes.push(Change { at: chunk.at, bytes: [] })
+        } else if chunk.id == "NAME" || chunk.id == "AUTH" || chunk.id == "(c) " || chunk.id == "ANNO" {
+            let value = id3_text(3u8, read_tag(edit, chunk.at, chunk.size)?[..]).replace("\0", "")
+            text.push(match chunk.id {
+                "NAME" => text_frame("TIT2", value),
+                "AUTH" => text_frame("TPE1", value),
+                "(c) " => text_frame("TCOP", value),
+                _ => comment_frame(value),
+            })
+        }
+        // Edited text chunks would contradict the ID3v2 tag.
+        if (chunk.id == "NAME" && edit.update.title.is_some()) || (chunk.id == "AUTH" && edit.update.artist.is_some()) ||
+            ((chunk.id == "ANNO" || chunk.id == "COMT") && edit.update.comment.is_some()) {
+            changes.push(Change { at: chunk.at, bytes: [] })
+        }
+    }
+    if !tagged { frames = move text }
+    let tag = render_id3(edit_id3(move frames, edit.update, edit.cover))?
+    let added: Vec<u8> = []
+    if !tag.is_empty() { added = chunk_bytes("ID3 ", tag[..], false) }
+    write_chunks(edit, out, found, changes, added, false, cancel)?
+}

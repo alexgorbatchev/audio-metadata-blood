@@ -1,0 +1,145 @@
+namespace audio_metadata
+
+priv fn append_bytes(out: std.sys.AtomicFile, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    out.write_all(bytes)?
+}
+
+/// The ID3v2 tag at the start of the file: its frames and where the rest begins.
+priv fn leading_id3(edit: Edit) -> (Vec<Frame>, u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let head = read_at(edit, 0, std.num.min(edit.length, 10u64))?
+    let size = id3_length(head[..])
+    if size == 0 { return ([], 0) }
+    let tag = read_tag(edit, 0, size)?
+    (parse_id3(tag[..])?, size)
+}
+
+/// An APEv2 tag ending at `end`, without the edited items, and where it starts.
+priv fn edited_ape(edit: Edit, end: u64) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if end < 32 { return ([], end) }
+    let footer = read_at(edit, end - 32, 32)?
+    if !is_tag(footer[..], 0, "APETAGEX") { return ([], end) }
+    let size = le32(footer[..], 12).to_u64()
+    let count = le32(footer[..], 16)
+    let flags = le32(footer[..], 20)
+    let headed = (flags & 0x80000000u32) != 0u32
+    let total = size + (if headed { 32u64 } else { 0u64 })
+    if size < 32 || total > end { fail corrupt() }
+    let items = read_tag(edit, end - size, size - 32)?
+    let edits: Vec<(str, Option<str>)> = [("title", edit.update.title.clone()), ("artist", edit.update.artist.clone()),
+        ("album", edit.update.album.clone()), ("genre", edit.update.genre.clone()), ("year", edit.update.date.clone()),
+        ("comment", edit.update.comment.clone())]
+    let kept = std.bytes.Bytes.new()
+    let written = 0u32
+    let at = 0u64
+    for _ in 0u32..count {
+        if at + 8 > items.len() { fail corrupt() }
+        let length = le32(items[..], at).to_u64()
+        let (key_end, value_at) = terminator(items[..], at + 8, 0u8)
+        if length > items.len() - value_at { fail corrupt() }
+        let key = std.text.lower(std.text.from_utf8_lossy(items[at + 8..key_end]))
+        let removed = for change in edits {
+            let (name, value) = change
+            if value.is_some() && key == name { break true }
+        } else { false }
+        if !removed { append_all(mut kept, items[at..value_at + length]); written += 1 }
+        at = value_at + length
+    }
+    let out = std.bytes.Bytes.new()
+    if written > 0 {
+        let length = (kept.len() + 32).to_u32()
+        if headed {
+            append_all(mut out, footer[..12])
+            out.push_u32_le(length)
+            out.push_u32_le(written)
+            out.push_u32_le(flags | 0x20000000u32)
+            append_all(mut out, footer[24..32])
+        }
+        append_all(mut out, kept.view_of())
+        append_all(mut out, footer[..12])
+        out.push_u32_le(length)
+        out.push_u32_le(written)
+        out.push_u32_le(flags)
+        append_all(mut out, footer[24..32])
+    }
+    (std.bytes.Bytes.into_vec(move out), end - total)
+}
+
+priv fn write_mpeg(edit: Edit, out: std.sys.AtomicFile, cancel: Option<view std.tasks.CancelSource>)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (frames, start) = leading_id3(edit)?
+    let end = edit.length
+    if end >= start + 128 {
+        let block = read_at(edit, end - 128, 128)?
+        if is_tag(block[..], 0, "TAG") {
+            // A stale ID3v1 block would contradict the edited tag.
+            end -= 128
+            if frames.is_empty() { frames = legacy_frames(block[..]) }
+        }
+    }
+    let (ape, audio_end) = edited_ape(edit, end)?
+    if audio_end < start { fail corrupt() }
+    append_bytes(out, render_id3(edit_id3(move frames, edit.update, edit.cover))?[..])?
+    copy_range(edit, out, start, audio_end, cancel)?
+    append_bytes(out, ape[..])?
+}
+
+priv fn write_aac(edit: Edit, out: std.sys.AtomicFile, cancel: Option<view std.tasks.CancelSource>)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (frames, start) = leading_id3(edit)?
+    append_bytes(out, render_id3(edit_id3(move frames, edit.update, edit.cover))?[..])?
+    copy_range(edit, out, start, edit.length, cancel)?
+}
+
+priv struct Block {
+    kind: u8
+    data: Vec<u8>
+}
+
+priv fn flac_picture(picture: Picture) -> Vec<u8> fails { std.Malformed } {
+    let encoded = std.bytes.of_str(picture_block(picture.data[..], picture_info(picture)))
+    std.enc.base64_decode_vec(encoded[..], .Standard)?
+}
+
+priv fn write_flac(edit: Edit, out: std.sys.AtomicFile, cancel: Option<view std.tasks.CancelSource>)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (frames, start) = leading_id3(edit)?
+    let marker = read_at(edit, start, 4)?
+    if !is_tag(marker[..], 0, "fLaC") { fail corrupt() }
+    let at = start + 4
+    let blocks: Vec<Block> = []
+    let comments: Vec<u8> = []
+    let last = false
+    while !last {
+        check_cancel(edit.token, cancel)?
+        let header = read_at(edit, at, 4)?
+        last = (header[0] & 0x80u8) != 0u8
+        let kind = header[0] & 0x7Fu8
+        let size = (header[1].to_u64() << 16) | (header[2].to_u64() << 8) | header[3].to_u64()
+        let data = read_at(edit, at + 4, size)?
+        at += 4 + size
+        if kind == 4u8 { comments = move data }
+        else if !(kind == 6u8 && edit.cover.is_some()) { blocks.push(Block { kind, data: move data }) }
+    }
+    if blocks.is_empty() || blocks[0].kind != 0u8 { fail corrupt() }
+    if comments.is_empty() { comments = [0, 0, 0, 0, 0, 0, 0, 0] }
+    // Pictures are stored as their own blocks, never as comments.
+    let cover = ""
+    blocks.push(Block { kind: 4u8, data: rewrite_comment(comments[..], .Flac, edit.update, cover, edit.cover.is_some())? })
+    if edit.cover is .Some(picture) {
+        let block = try { flac_picture(picture)? } catch { std.Malformed => fail corrupt() }
+        blocks.push(Block { kind: 6u8, data: move block })
+    }
+    // A leading ID3 tag takes the text edits, so that it does not contradict the comments.
+    if start > 0 { append_bytes(out, render_id3(edit_id3(move frames, edit.update, .None))?[..])? }
+    append_bytes(out, marker[..])?
+    for i in 0u64..blocks.len() {
+        let size = blocks[i].data.len()
+        if size >= 16777216 { fail Error.Invalid { message: "writing tags: a FLAC block is too large" } }
+        let header = std.bytes.Bytes.new()
+        header.push_byte(blocks[i].kind | (if i + 1 == blocks.len() { 0x80u8 } else { 0u8 }))
+        header.push_u24_be(size.to_u32())
+        append_bytes(out, header.view_of())?
+        append_bytes(out, blocks[i].data[..])?
+    }
+    copy_range(edit, out, at, edit.length, cancel)?
+}
