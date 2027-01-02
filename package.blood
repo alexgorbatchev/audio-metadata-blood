@@ -1,12 +1,12 @@
 Package {
     name: "audio_metadata"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Process, .Fs, .Env, .Clock, .Random]
     test_caps: [.Process, .Fs, .Env, .Clock, .Random, .Net, .Scheduler]
     deps: [
-        Dep { name: "chromaprint", source: .Git { url: "https://github.com/alexgorbatchev/chromaprint-blood.git", rev: "7a144e22ca913e7a6fb1d06fb2f4bf7fffd5889f" } },
-        Dep { name: "cli_deps", source: .Git { url: "https://github.com/alexgorbatchev/cli-deps-blood.git", rev: "92bccec0703c0c70e51d9f19a92a3fce6ff4346d" }, caps: [.Fs, .Env, .Process], allow_ffi: true },
-        Dep { name: "shazam", source: .Git { url: "https://github.com/alexgorbatchev/shazam-blood.git", rev: "468f2a4dd50fa04a8824ddb2d05f1d62640006da" }, caps: [.Process, .Clock, .Random, .Fs, .Env] },
+        Dep { name: "chromaprint", source: .Git { url: "https://github.com/alexgorbatchev/chromaprint-blood.git", rev: "f50ebca58574bff0857f9233d247672799012148" } },
+        Dep { name: "cli_deps", source: .Git { url: "https://github.com/alexgorbatchev/cli-deps-blood.git", rev: "e321f22390219b575024d1bf8ac9de3d94817abe" }, caps: [.Fs, .Env, .Process], allow_ffi: true },
+        Dep { name: "shazam", source: .Git { url: "https://github.com/alexgorbatchev/shazam-blood.git", rev: "9431c84bb6d68513bdc471fbcb9ba47f0d3f5fb1" }, caps: [.Process, .Clock, .Random, .Fs, .Env] },
     ]
     grants: [
     ]
